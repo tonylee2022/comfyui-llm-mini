@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_RUNTIME_ROOT = PACKAGE_ROOT / "runtime" / "llama_cpp"
 PRIVATE_RUNTIME_CONFIG = PRIVATE_RUNTIME_ROOT / "runtime_config.json"
 MODEL_PRESET_PATH = PRIVATE_RUNTIME_ROOT / "models-preset.ini"
+ROUTER_MODELS_ROOT = PRIVATE_RUNTIME_ROOT / "router-models"
+RUNTIME_MODEL_ALIAS_PREFIX = "__llm_mini_runtime__"
 MODEL_CONFIGS_OPTION = "model_configs"
 UNLOAD_INHERIT = "inherit"
 UNLOAD_AFTER_RUN = "after_run"
@@ -379,17 +382,63 @@ def save_llama_cpp_model_config(model: Any, values: dict[str, Any] | None) -> di
     return normalized
 
 
-def write_llama_cpp_model_preset(settings: LlamaCppSettings | None = None) -> Path:
+def _catalog_id(path: Path, model_root: Path, used_ids: set[str]) -> str:
+    model_id = re.sub(r"-00001-of-\d{5}$", "", path.stem, flags=re.IGNORECASE)
+    if model_id in used_ids:
+        suffix = hashlib.sha256(path.relative_to(model_root).as_posix().encode("utf-8")).hexdigest()[:8]
+        model_id = f"{model_id}-{suffix}"
+    used_ids.add(model_id)
+    return model_id
+
+
+def discover_llama_cpp_model_catalog(model_root: Path) -> dict[str, list[dict[str, str]]]:
+    """扫描整个 LLM 目录，分别返回主 GGUF 与视觉投影文件。"""
+    catalog: dict[str, list[dict[str, str]]] = {"main": [], "vision": []}
+    if not model_root.is_dir():
+        return catalog
+
+    used_main_ids: set[str] = set()
+    used_vision_ids: set[str] = set()
+    for path in sorted(model_root.rglob("*.gguf"), key=lambda item: str(item).lower()):
+        if "mmproj" in path.name.lower():
+            catalog["vision"].append({
+                "id": _catalog_id(path, model_root, used_vision_ids),
+                "path": str(path.resolve()),
+                "relative_path": path.relative_to(model_root).as_posix(),
+            })
+            continue
+        shard = re.search(r"-(\d{5})-of-(\d{5})$", path.stem, re.IGNORECASE)
+        if shard and shard.group(1) != "00001":
+            continue
+        catalog["main"].append({
+            "id": _catalog_id(path, model_root, used_main_ids),
+            "path": str(path.resolve()),
+            "relative_path": path.relative_to(model_root).as_posix(),
+        })
+    return catalog
+
+
+def discover_llama_cpp_model_entries(model_root: Path) -> list[dict[str, str]]:
+    """将每个主 GGUF 注册为独立的纯文本基础预设。"""
+    entries = []
+    for model in discover_llama_cpp_model_catalog(model_root)["main"]:
+        entries.append({
+            "alias": model["id"],
+            "model": model["path"],
+            "mmproj": "",
+            "config_id": model["id"],
+        })
+    return entries
+
+
+def write_llama_cpp_model_preset(
+    settings: LlamaCppSettings | None = None,
+    dynamic_entries: list[dict[str, str]] | None = None,
+) -> Path:
     settings = settings or llama_cpp_settings()
-    lines = [
-        "version = 1",
-        "",
-        "[*]",
-        f"ctx-size = {settings.context_size}",
-        f"n-gpu-layers = {settings.n_gpu_layers}",
-    ]
-    for model, values in sorted(load_llama_cpp_model_configs().items()):
-        lines.extend(["", f"[{model}]"])
+    model_configs = load_llama_cpp_model_configs()
+
+    def append_runtime_options(values: dict[str, Any]) -> None:
         for field, (argument, _, _) in MODEL_CONFIG_INTEGER_FIELDS.items():
             if field in values:
                 lines.append(f"{argument} = {values[field]}")
@@ -401,6 +450,34 @@ def write_llama_cpp_model_preset(settings: LlamaCppSettings | None = None) -> Pa
                 lines.append(f"{argument} = {values[field]}")
         if values.get("advanced"):
             lines.extend(values["advanced"].splitlines())
+
+    lines = [
+        "version = 1",
+        "",
+        "[*]",
+        f"ctx-size = {settings.context_size}",
+        f"n-gpu-layers = {settings.n_gpu_layers}",
+    ]
+    used_config_ids: set[str] = set()
+    entries = discover_llama_cpp_model_entries(settings.model_root)
+    entries.extend(dynamic_entries or [])
+    for entry in entries:
+        lines.extend([
+            "",
+            f"[{entry['alias']}]",
+            f"model = {entry['model']}",
+            f"alias = {entry['alias']}",
+        ])
+        if entry["mmproj"]:
+            lines.append(f"mmproj = {entry['mmproj']}")
+        config_id = entry.get("config_id", entry["alias"])
+        append_runtime_options(model_configs.get(config_id, {}))
+        used_config_ids.add(config_id)
+    for model, values in sorted(model_configs.items()):
+        if model in used_config_ids:
+            continue
+        lines.extend(["", f"[{model}]"])
+        append_runtime_options(values)
     MODEL_PRESET_PATH.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
@@ -600,6 +677,8 @@ class LlamaCppRuntime:
         self._deferred_policies: dict[str, set[str]] = {}
         self._reader: threading.Thread | None = None
         self._maintenance = False
+        self._dynamic_profiles: dict[str, dict[str, str]] = {}
+        self._dynamic_model_root = ""
 
     @property
     def running(self) -> bool:
@@ -647,9 +726,14 @@ class LlamaCppRuntime:
             if self.running:
                 return self.status(include_models=False)
             settings = llama_cpp_settings()
+            model_root_key = str(settings.model_root)
+            if self._dynamic_model_root and self._dynamic_model_root != model_root_key:
+                self._dynamic_profiles.clear()
+            self._dynamic_model_root = model_root_key
             executable_spec, help_text = self._validate_start(settings)
             executable = executable_spec.path
-            preset_path = write_llama_cpp_model_preset(settings)
+            preset_path = write_llama_cpp_model_preset(settings, list(self._dynamic_profiles.values()))
+            ROUTER_MODELS_ROOT.mkdir(parents=True, exist_ok=True)
             self._port = self._free_port()
             self._token = secrets.token_urlsafe(32)
             self._log_tail.clear()
@@ -657,7 +741,7 @@ class LlamaCppRuntime:
                 str(executable),
                 "--host", "127.0.0.1",
                 "--port", str(self._port),
-                "--models-dir", str(settings.model_root),
+                "--models-dir", str(ROUTER_MODELS_ROOT),
                 "--models-preset", str(preset_path),
                 "--models-max", str(settings.models_max),
                 "--no-webui",
@@ -809,14 +893,77 @@ class LlamaCppRuntime:
             raise LlamaCppError(f"llama-server HTTP {response.status_code}: {message}")
         return response
 
-    def models(self, reload: bool = False) -> list[dict[str, Any]]:
+    def models(self, reload: bool = False, include_internal: bool = False) -> list[dict[str, Any]]:
         response = self._request("GET", "models" + ("?reload=1" if reload else ""), timeout=30)
         payload = response.json()
         data = payload.get("data", []) if isinstance(payload, dict) else []
-        return [item for item in data if isinstance(item, dict) and item.get("id")]
+        models = [item for item in data if isinstance(item, dict) and item.get("id")]
+        if include_internal:
+            return models
+        return [
+            item for item in models
+            if not str(item.get("id", "")).startswith(RUNTIME_MODEL_ALIAS_PREFIX)
+        ]
 
     def _model(self, model: str, reload: bool = False) -> dict[str, Any] | None:
-        return next((item for item in self.models(reload=reload) if item.get("id") == model), None)
+        return next(
+            (item for item in self.models(reload=reload, include_internal=True) if item.get("id") == model),
+            None,
+        )
+
+    def model_config_id(self, model: str) -> str:
+        with self._lock:
+            entry = self._dynamic_profiles.get(str(model or "").strip())
+            return entry.get("config_id", model) if entry else model
+
+    def ensure_model_profile(self, model: str, vision_model: str = "") -> str:
+        """按选择项注册运行预设；视觉组合只在第一次实际使用时创建。"""
+        model = str(model or "").strip()
+        vision_model = str(vision_model or "").strip()
+        if not model:
+            raise ValueError("Select a local llama.cpp main model.")
+
+        settings = llama_cpp_settings()
+        model_root_key = str(settings.model_root)
+        catalog = discover_llama_cpp_model_catalog(settings.model_root)
+        main = next((item for item in catalog["main"] if item["id"] == model), None)
+        if main is None:
+            raise ValueError(f"Selected local llama.cpp main model was not found: {model}")
+        if not vision_model:
+            return main["id"]
+
+        vision = next((item for item in catalog["vision"] if item["id"] == vision_model), None)
+        if vision is None:
+            raise ValueError(f"Selected local llama.cpp vision model was not found: {vision_model}")
+        digest = hashlib.sha256(
+            f"{main['relative_path']}\0{vision['relative_path']}".encode("utf-8")
+        ).hexdigest()[:16]
+        alias = f"{RUNTIME_MODEL_ALIAS_PREFIX}{digest}"
+        entry = {
+            "alias": alias,
+            "model": main["path"],
+            "mmproj": vision["path"],
+            "config_id": main["id"],
+        }
+
+        with self._lock:
+            if self._dynamic_model_root and self._dynamic_model_root != model_root_key:
+                self._dynamic_profiles.clear()
+            self._dynamic_model_root = model_root_key
+            if alias in self._dynamic_profiles:
+                return alias
+            self._dynamic_profiles[alias] = entry
+            if not self.running:
+                return alias
+            try:
+                write_llama_cpp_model_preset(settings, list(self._dynamic_profiles.values()))
+                if not any(item.get("id") == alias for item in self.models(reload=True, include_internal=True)):
+                    raise LlamaCppError(f"llama.cpp router did not register the requested model profile: {alias}")
+            except Exception:
+                self._dynamic_profiles.pop(alias, None)
+                write_llama_cpp_model_preset(settings, list(self._dynamic_profiles.values()))
+                raise
+        return alias
 
     def _maybe_release_comfy_memory(self, record: dict[str, Any], policy: str) -> None:
         if policy != MEMORY_AUTO:
@@ -923,7 +1070,7 @@ class LlamaCppRuntime:
         preview = self._model(model, reload=True)
         if preview is None:
             raise LlamaCppError(f"llama.cpp model was not found: {model}")
-        modalities = effective_model_input_modalities(model, preview)
+        modalities = effective_model_input_modalities(self.model_config_id(model), preview)
         if has_images and "image" not in modalities:
             raise LlamaCppError(f"The selected llama.cpp model does not advertise image input support: {model}")
         if has_video and "video" not in modalities:

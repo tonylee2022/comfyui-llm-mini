@@ -21,7 +21,9 @@ function updateAllRelatedNodes(providerId, models) {
 
 async function refreshAllApiChatNodes() {
   if (!app.graph || !app.graph._nodes) return;
-  const chatNodes = app.graph._nodes.filter((item) => item && item.comfyClass === "LLMMiniApiChat");
+  const chatNodes = app.graph._nodes.filter(
+    (item) => item && ["LLMMiniApiChat", "LLMMiniQwenImagePERewrite"].includes(item.comfyClass)
+  );
   await Promise.all(chatNodes.map((item) => refreshProviderWidgets(item)));
 }
 

@@ -33,6 +33,7 @@
 - 支持 API Key、环境变量、Codex OAuth、xAI OAuth 凭据路径。
 - 支持 OpenAI-compatible、Claude、Gemini、xAI 和 Codex 聊天接口。
 - 支持项目托管的 llama.cpp 本地 GGUF 文本/视觉模型，以及按次、常驻或空闲卸载策略。
+- 提供 Qwen Image 2.1 PE 提示词改写节点，内置官方 T2I/Edit 模板并拆分提示词与画幅结果。
 - 支持 Git 跟踪的 `persona/*.txt` 内置人格面具，以及 Git 忽略的 `persona_local/*.txt` 本地人格面具作为系统提示词。
 - 提供独立的“翻译”节点，可选择提供商、模型、输入语言、输出语言、语气和语气程度。
 - OpenAI 与 Codex 图像使用独立节点，后端按提供商拆分。
@@ -79,13 +80,21 @@ python3 llama_cpp_setup.py install-runtime --backend auto
 - `--offline` 只使用已校验的下载缓存；`--force` 原子替换已有私有运行时。安装器不下载模型。
 - 节点更新不会自动升级运行时。Provider Manager 可显式安装、升级或修复：有活动请求时拒绝操作，安装期间阻止新请求，校验通过后才原子替换旧运行时。
 
-将 GGUF 放入默认的 `ComfyUI/models/LLM`，或在 Provider Manager 选择 `llama_cpp` 后设置绝对模型目录。视觉模型应放在独立子目录中，主 GGUF 与文件名以 `mmproj` 开头的投影 GGUF 放在一起。Provider Manager 提供“检查 llama.cpp”“复制安装帮助”“安装 / 升级 llama.cpp”、启动/停止、刷新、加载和卸载；router 仅监听 `127.0.0.1`，使用动态端口和临时 API Key。
+将 GGUF 放入默认的 `ComfyUI/models/LLM`，或在 Provider Manager 选择 `llama_cpp` 后设置绝对模型目录。插件会递归发现整个目录树：非 mmproj GGUF 作为主模型，文件名包含 `mmproj` 的 GGUF 作为独立视觉模型，不要求两者位于同一目录或按文件名自动配对。Provider Manager 提供“检查 llama.cpp”“复制安装帮助”“安装 / 升级 llama.cpp”、启动/停止、刷新、加载和卸载；router 仅监听 `127.0.0.1`，使用动态端口和临时 API Key。
 
 模型管理弹窗中的“配置”可为每个模型覆盖上下文长度、GPU 层数、并行槽位、批处理、微批处理、CPU 线程、Flash Attention、KV Cache 类型、每帧最大视觉 Token、视频分析帧率和 MTP 推测解码，也可填写经过安全校验的高级 `name = value` 参数。MTP 仅适用于包含兼容 NextN/MTP 层的 GGUF；草稿 Token 数应按模型能力设置。图像和视频输入能力可选择自动检测、手动启用或手动禁用；单模型覆盖优先于 router 上报，但手动启用不会让不支持该模态的 GGUF/mmproj 获得相应能力。运行参数留空时继承 Provider Manager 默认值，并写入官方 `--models-preset` INI，重启本插件管理的 router 后生效；模态覆盖是插件元数据，立即生效且不会作为 llama-server 参数。默认 `models_max=1`，文本模型和视觉模型不会无意间同时常驻；视觉模型的主 GGUF 与 mmproj 仍作为一个完整实例加载。
 
-API Chat 的可选 `VIDEO` 输入可连接 ComfyUI `Load Video` 节点。插件优先读取 VIDEO 对象的原始文件或字节，不设置 llama-server 媒体目录，也不主动转码、缩放或改变源帧率；视频通过官方 `input_video.data` 发送到本地回环服务，单个视频最大 200 MiB，并且始终从 `history_json` 移除。llama.cpp 默认以 4 FPS 分析，单模型配置可通过“视频分析帧率”覆盖；可用模型还必须在 router 的 `architecture.input_modalities` 中实际声明 `video`，否则请求会在加载前失败。对于长视频，可用“每帧最大视觉 Token”和视频分析帧率共同控制上下文与显存占用。
+API Chat 选择 `llama_cpp` 时会显示独立的“本地视觉模型”选项。纯文本聊天只加载主模型；聊天包含图像、图像 URL、历史图像或视频时，必须选择一个 mmproj，运行时才会按需注册“主模型 + 视觉模型”的内部配置。插件不会预先罗列全部组合，内部配置也不会出现在模型下拉框中；首次使用新组合时只热刷新 router 的模型列表，不重启 router。可选 `VIDEO` 输入可连接 ComfyUI `Load Video` 节点。插件优先读取 VIDEO 对象的原始文件或字节，不设置 llama-server 媒体目录，也不主动转码、缩放或改变源帧率；视频通过官方 `input_video.data` 发送到本地回环服务，单个视频最大 200 MiB，并且始终从 `history_json` 移除。llama.cpp 默认以 4 FPS 分析，主模型配置可通过“视频分析帧率”覆盖；组合加载后还必须在 router 的 `architecture.input_modalities` 中实际声明 `video`，否则请求会在加载前失败。对于长视频，可用“每帧最大视觉 Token”和视频分析帧率共同控制上下文与显存占用。
 
 API Chat 和翻译节点选择 `llama_cpp` 后会显示本地卸载策略：`after_run` 在活动请求归零后卸载，`keep_warm` 保持驻留，`idle` 在配置的空闲时间后卸载。节点默认使用 `after_run`；旧工作流中的 `inherit` 会迁移为该策略。默认显存策略 `auto` 仅在预计显存不足时尝试释放 ComfyUI 模型；设为 `keep` 可禁止主动释放。
+
+### Qwen Image 2.1 PE 提示词改写
+
+`Qwen Image 2.1 PE Rewrite` 沿用 API Chat 中已配置的提供商与固定模型列表，也支持本项目管理的 llama.cpp router 和本地 GGUF。任务需要明确选择：`t2i` 只接受文字，`edit` 接收图片和编辑要求，`reverse_t2i` 使用 T2I 主模型与视觉模型在一次推理中直接从图片生成可用于文生图的提示词。本地模式分别配置 `t2i_model`、`edit_model` 和 `vision_model`（mmproj）；Edit 模型仅用于 `edit`，不参与 `reverse_t2i`。三个列表扫描整个 LLM 目录及其子目录，不要求文件位于 Qwen PE 专用目录，也不根据 T2I、Edit 或视觉模型的名称自动配对；主模型列表包含全部非 mmproj GGUF，视觉模型列表包含全部 mmproj GGUF，由用户自行选择。每个文件以实际文件名去掉 `.gguf` 后作为选择 ID，重名时附加稳定后缀；目录只用于组织文件。`t2i` 以纯文本方式加载所选主模型；`edit` 与 `reverse_t2i` 首次实际使用相应主模型与 mmproj 时才向 router 注册内部配置，不预生成全部组合，也不重启 router。不兼容组合会由 llama.cpp 在加载阶段报错。非本地模式继续使用 `provider + model_name`，执行 `edit` 或 `reverse_t2i` 时提供商必须在 Provider Manager 中声明支持图像输入。节点最多接收 10 张参考图，图像沿用 API Chat 的现有规则：超过约 4MP 时等比例缩放后再发送，不改变原始 ComfyUI `IMAGE`。
+
+节点直接输出 `rewritten_prompt`、`wh_ratio` 和 `ratio_follow`。可选的多行 `system_prompt_input` 输入框用于填写额外系统要求，其内容追加到官方模板之后，而节点必需的结构化输出、图像引用、语言和透明通道运行规则仍放在最后；该输入框更适合补充风格或内容约束，不应重复粘贴完整官方模板。输出语言可选中文或英文（默认英文），只约束 `rewritten_prompt` 的描述文字，不翻译图片中要求保留的原文、专有名词或 `<imageN>` 标签。`reverse_t2i` 只进行一次推理：T2I 主模型搭配所选视觉模型读取图片，并直接按 T2I JSON 结构输出最终提示词，避免中间视觉描述造成细节损失。`transparent_rgba` 会向最终 T2I/Edit 系统提示词和改写结果加入 RGBA、alpha 通道及透明背景要求，但实际输出是否具有 alpha 仍取决于下游图像模型、VAE 和保存流程。`seed` 仅发送给 llama.cpp；本地模式保留随机种及其“生成后控制”，并隐藏“锁定缓存”。非本地模式隐藏随机种和关联控制，并显示“锁定缓存”：开启时相同输入复用 ComfyUI 缓存，关闭时每次执行都会重新请求并可能产生额外费用。`max_tokens` 是模型调用的生成上限。若模型因最大输出或上下文长度而截断，节点会在提供商返回用量时报告 Token 信息，不会自动关闭思考重试；请先调高最大输出，仍不足时再检查模型上下文限制。本地上下文长度继续在 Provider Manager 的单模型“配置”中维护，修改模型文件或配置后需重启 llama.cpp router。非本地模型只是使用同一模板流程进行普通 Chat/Vision 调用，并不等同于官方 PE 权重，效果与费用取决于所选服务。
+
+本节点包含的官方提示词模板受单独的 [Qwen Research License](LICENSE-QWEN-RESEARCH) 约束，仅限非商业研究或评估；它们不按本项目的 AGPL-3.0 重新许可。
 
 ### 文件和命令行备用配置
 
@@ -121,6 +130,7 @@ Provider ID 必须以字母或数字开头，只能包含字母、数字、点�
 ## 节点参数说明
 
 - `翻译`节点直接接收和输出文本，使用已配置的聊天提供商完成翻译。切换提供商时，模型列表会联动切换为该提供商在插件配置中的默认模型，不会请求远程模型列表。输入语言可选择自动检测，节点名称和语言下拉选项只跟随 ComfyUI 前端语言设置。
+- `Qwen Image 2.1 PE Rewrite` 沿用 API Chat 的提供商和固定模型列表，也支持分别配置本地 T2I、Edit 和 mmproj；任务为 `t2i`、`edit` 或单阶段的 `reverse_t2i`，结果拆分为改写提示词、宽高比和跟随图像比例。
 - OpenAI Image 与 Codex Image 的 `model_name` 都表示 GPT Image 图像模型；Codex 后端固定使用 `gpt-5.5` 作为 Responses API 主模型，并把图像模型、尺寸、质量和背景传给 `image_generation` 工具。
 - xAI 图像节点默认使用 `grok-imagine-image-2.0`，并保留 `grok-imagine-image-quality` 与 `grok-imagine-image`。2.0 图像生成支持 `medium`（默认）和 `low` 质量；xAI 当前编辑文档未定义 `quality` 参数，因此编辑节点暂不发送该值。
 - OpenAI/Codex 与 xAI 节点中标注为缓存控制的 `seed` 只用于触发重新执行，不会发送给对应 API。

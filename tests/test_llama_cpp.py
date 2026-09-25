@@ -11,11 +11,12 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from core import llama_cpp
 from core import llama_cpp_install
 from core import media
+from core import qwen_pe
 import install as install_hook
 import llama_cpp_setup
 
@@ -25,6 +26,8 @@ test_package = types.ModuleType(TEST_PACKAGE)
 test_package.__path__ = [str(Path(__file__).resolve().parents[1])]
 sys.modules.setdefault(TEST_PACKAGE, test_package)
 openai_compatible = importlib.import_module(f"{TEST_PACKAGE}.providers.openai_compatible")
+qwen_pe_node = importlib.import_module(f"{TEST_PACKAGE}.nodes.qwen_pe")
+local_llama_cpp = importlib.import_module(f"{TEST_PACKAGE}.core.llama_cpp")
 
 
 class LlamaCppSetupTests(unittest.TestCase):
@@ -195,6 +198,129 @@ class LlamaCppSettingsTests(unittest.TestCase):
         self.assertIn("[*]\nctx-size = 32768\nn-gpu-layers = 999", preset)
         self.assertIn("[vision-model]\nctx-size = 65536\nn-gpu-layers = 80\nflash-attn = auto", preset)
 
+    def test_qwen_pe_models_can_use_any_main_and_mmproj_from_the_llm_tree(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_root = Path(temp_dir)
+            text_root = model_root / "general-chat"
+            edit_root = model_root / "custom-model"
+            vision_root = model_root / "projectors" / "unrelated-name"
+            text_root.mkdir()
+            edit_root.mkdir()
+            vision_root.mkdir(parents=True)
+            text_model = text_root / "model-a.gguf"
+            edit_model = edit_root / "model-b.gguf"
+            vision_model = vision_root / "arbitrary.mmproj-f16.gguf"
+            text_model.touch()
+            edit_model.touch()
+            vision_model.touch()
+
+            discovered = qwen_pe.discover_local_pe_models(model_root)
+            self.assertCountEqual(discovered["t2i"], ["model-a", "model-b"])
+            self.assertCountEqual(discovered["edit"], ["model-a", "model-b"])
+            self.assertEqual(discovered["vision"], ["arbitrary.mmproj-f16"])
+
+            config = configparser.ConfigParser()
+            config.add_section("llama_cpp")
+            config["llama_cpp"][llama_cpp.MODEL_CONFIGS_OPTION] = json.dumps({
+                "model-b": {"context_size": 49152}
+            })
+            settings = llama_cpp.LlamaCppSettings(models_dir=temp_dir)
+            with (
+                patch.object(llama_cpp, "MODEL_PRESET_PATH", model_root / "models-preset.ini"),
+                patch.object(llama_cpp, "load_ini", return_value=config),
+                patch.object(llama_cpp, "llama_cpp_settings", return_value=settings),
+            ):
+                runtime = llama_cpp.LlamaCppRuntime()
+                edit_alias = runtime.ensure_model_profile("model-b", "arbitrary.mmproj-f16")
+                self.assertEqual(
+                    runtime.ensure_model_profile("model-b", "arbitrary.mmproj-f16"),
+                    edit_alias,
+                )
+                preset = llama_cpp.write_llama_cpp_model_preset(
+                    settings, list(runtime._dynamic_profiles.values())
+                ).read_text(encoding="utf-8")
+            self.assertTrue(edit_alias.startswith(llama_cpp.RUNTIME_MODEL_ALIAS_PREFIX))
+            self.assertIn("[model-a]", preset)
+            self.assertIn(f"[{edit_alias}]", preset)
+            self.assertEqual(preset.count(f"[{edit_alias}]"), 1)
+            self.assertEqual(preset.count("mmproj ="), 1)
+            t2i_section = preset.split("[model-a]", 1)[1].split("\n[", 1)[0]
+            edit_section = preset.split(f"[{edit_alias}]", 1)[1].split("\n[", 1)[0]
+            self.assertIn(f"model = {text_model}", t2i_section)
+            self.assertNotIn("mmproj =", t2i_section)
+            self.assertIn(f"model = {edit_model}", edit_section)
+            self.assertIn(f"mmproj = {vision_model}", edit_section)
+            self.assertIn("ctx-size = 49152", edit_section)
+
+    def test_general_model_uses_file_stem_id_without_automatic_mmproj_binding(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_root = Path(temp_dir)
+            qwen_root = model_root / "Qwen3.8-27B-Uncensored"
+            qwen_root.mkdir()
+            main = qwen_root / "Qwen3.8-27B-Uncensored-Q4_K_M.gguf"
+            mmproj = qwen_root / "mmproj-Qwen3.8-27B-Uncensored-f16.gguf"
+            main.touch()
+            mmproj.touch()
+
+            entries = llama_cpp.discover_llama_cpp_model_entries(model_root)
+            catalog = llama_cpp.discover_llama_cpp_model_catalog(model_root)
+
+        public_entry = next(
+            entry for entry in entries
+            if entry["alias"] == "Qwen3.8-27B-Uncensored-Q4_K_M"
+        )
+        self.assertEqual(public_entry, {
+            "alias": "Qwen3.8-27B-Uncensored-Q4_K_M",
+            "model": str(main.resolve()),
+            "mmproj": "",
+            "config_id": "Qwen3.8-27B-Uncensored-Q4_K_M",
+        })
+        self.assertEqual(catalog["vision"][0]["path"], str(mmproj.resolve()))
+        self.assertFalse(any(
+            entry["alias"].startswith(llama_cpp.RUNTIME_MODEL_ALIAS_PREFIX)
+            for entry in entries
+        ))
+
+    def test_runtime_router_aliases_are_hidden_from_public_model_lists(self):
+        runtime = llama_cpp.LlamaCppRuntime()
+        internal_id = f"{llama_cpp.RUNTIME_MODEL_ALIAS_PREFIX}deadbeef"
+        response = Mock()
+        response.json.return_value = {
+            "data": [{"id": "public-model"}, {"id": internal_id}]
+        }
+        with patch.object(runtime, "_request", return_value=response):
+            self.assertEqual(runtime.models(), [{"id": "public-model"}])
+            self.assertEqual(
+                runtime.models(include_internal=True),
+                [{"id": "public-model"}, {"id": internal_id}],
+            )
+            self.assertEqual(runtime._model(internal_id), {"id": internal_id})
+
+    def test_running_router_hot_reloads_new_profile_without_restart(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_root = Path(temp_dir)
+            main = model_root / "chat.gguf"
+            vision = model_root / "any.mmproj.gguf"
+            main.touch()
+            vision.touch()
+            settings = llama_cpp.LlamaCppSettings(models_dir=temp_dir)
+            runtime = llama_cpp.LlamaCppRuntime()
+            runtime._process = Mock(poll=Mock(return_value=None))
+            runtime._port = 12345
+            with (
+                patch.object(llama_cpp, "llama_cpp_settings", return_value=settings),
+                patch.object(llama_cpp, "write_llama_cpp_model_preset") as write_preset,
+                patch.object(runtime, "models") as models,
+            ):
+                models.side_effect = lambda reload=False, include_internal=False: [
+                    {"id": next(iter(runtime._dynamic_profiles))}
+                ]
+                alias = runtime.ensure_model_profile("chat", "any.mmproj")
+
+            self.assertTrue(alias.startswith(llama_cpp.RUNTIME_MODEL_ALIAS_PREFIX))
+            write_preset.assert_called_once()
+            models.assert_called_once_with(reload=True, include_internal=True)
+
     def test_modality_overrides_take_precedence_and_are_not_server_arguments(self):
         record = {"id": "vision-model", "architecture": {"input_modalities": ["text", "image"]}}
         configs = {"vision-model": {"supports_image": "disabled", "supports_video": "enabled"}}
@@ -321,6 +447,7 @@ class LlamaCppLifecycleTests(unittest.TestCase):
             patch.object(llama_cpp, "llama_cpp_settings", return_value=settings),
             patch.object(runtime, "_validate_start", return_value=(llama_cpp.LlamaCppExecutable(Path("/tmp/llama-server"), "configured", (Path("/tmp"),)), "--models-dir --models-max --models-preset --fit")),
             patch.object(llama_cpp, "write_llama_cpp_model_preset", return_value=Path("/tmp/models-preset.ini")),
+            patch.object(llama_cpp, "ROUTER_MODELS_ROOT", Path("/tmp/router-models")),
             patch.object(runtime, "_free_port", return_value=43210),
             patch.object(runtime, "status", return_value={"running": True}),
             patch.object(llama_cpp, "check_interrupted"),
@@ -337,6 +464,7 @@ class LlamaCppLifecycleTests(unittest.TestCase):
         self.assertNotIn("--api-key", args[0])
         self.assertNotIn("--ctx-size", args[0])
         self.assertNotIn("--n-gpu-layers", args[0])
+        self.assertEqual(args[0][args[0].index("--models-dir") + 1], "/tmp/router-models")
         self.assertEqual(args[0][args[0].index("--models-preset") + 1], "/tmp/models-preset.ini")
         self.assertTrue(kwargs["env"]["LLAMA_API_KEY"])
         self.assertNotIn("shell", kwargs)
@@ -515,6 +643,66 @@ class LlamaCppVideoInputTests(unittest.TestCase):
 
 
 class LlamaCppChatThinkingTests(unittest.TestCase):
+    def test_local_chat_uses_selected_main_and_vision_models(self):
+        response = Mock(
+            choices=[Mock(message=Mock(content="done", reasoning_content=""), finish_reason="stop")],
+            usage=None,
+        )
+        openai_client = Mock()
+        openai_client.chat.completions.create.return_value = response
+        openai_module = types.ModuleType("openai")
+        openai_module.OpenAI = Mock(return_value=openai_client)
+        runtime = Mock()
+        runtime.ensure_model_profile.return_value = "__llm_mini_runtime__selected"
+        runtime.model_session.return_value = MagicMock()
+        runtime.model_session.return_value.__enter__.return_value = (
+            "http://127.0.0.1:1234/v1/",
+            "token",
+        )
+        client = openai_compatible.ApiChatClient("llama_cpp", "main-model", "", "")
+
+        with (
+            patch.object(client, "_resolve_credentials", return_value=("", "", "", "llama_cpp")),
+            patch.object(local_llama_cpp, "RUNTIME", runtime),
+            patch.dict(sys.modules, {"openai": openai_module}),
+        ):
+            result = client.send(
+                "describe",
+                "system",
+                0.7,
+                256,
+                image_url="data:image/png;base64,abc",
+                local_vision_model="vision-model",
+            )
+
+        self.assertEqual(result[0], "done")
+        runtime.ensure_model_profile.assert_called_once_with("main-model", "vision-model")
+        request = openai_client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["model"], "__llm_mini_runtime__selected")
+
+    def test_local_chat_media_requires_explicit_vision_model(self):
+        client = openai_compatible.ApiChatClient("llama_cpp", "main-model", "", "")
+        with (
+            patch.object(client, "_resolve_credentials", return_value=("", "", "", "llama_cpp")),
+            self.assertRaisesRegex(RuntimeError, "vision model"),
+        ):
+            client.send(
+                "describe",
+                "system",
+                0.7,
+                256,
+                image_url="data:image/png;base64,abc",
+                local_vision_model="None",
+            )
+
+    def test_enabled_thinking_explicitly_enables_llama_chat_template(self):
+        result = openai_compatible.apply_llama_cpp_thinking_level(
+            {"temperature": 0.7},
+            "enabled",
+        )
+        self.assertTrue(result["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        self.assertNotIn("reasoning_effort", result)
+
     def test_disabled_thinking_uses_llama_server_request_parameters(self):
         result = openai_compatible.apply_llama_cpp_thinking_level(
             {"temperature": 0.7, "extra_body": {"custom": True}},
@@ -534,6 +722,278 @@ class LlamaCppChatThinkingTests(unittest.TestCase):
             openai_compatible.validate_llama_cpp_final_text("", secret_reasoning)
         self.assertIn("reasoning but no final response", str(raised.exception))
         self.assertNotIn(secret_reasoning, str(raised.exception))
+
+
+class QwenPePromptTests(unittest.TestCase):
+    def test_builtin_personas_are_prompt_only_while_node_templates_stay_structured(self):
+        persona_root = Path(__file__).resolve().parents[1] / "persona"
+        personas = [
+            persona_root / "Qwen Image 2.1 PE T2I.txt",
+            persona_root / "Qwen Image 2.1 PE Edit.txt",
+        ]
+        for persona_path in personas:
+            with self.subTest(persona=persona_path.name):
+                persona = persona_path.read_text(encoding="utf-8")
+                self.assertIn("Return only the rewritten", persona)
+                self.assertNotIn('"wh_ratio"', persona)
+                self.assertNotIn('"ratio_follow"', persona)
+                self.assertNotIn('"rewritten_prompt"', persona)
+
+        t2i_template = qwen_pe.load_system_prompt("t2i")
+        edit_template = qwen_pe.load_system_prompt("edit")
+        self.assertIn('"rewritten_prompt"', t2i_template)
+        self.assertIn('"wh_ratio"', t2i_template)
+        self.assertIn('"ratio_follow"', edit_template)
+
+    def test_non_local_cache_lock_controls_execution_fingerprint(self):
+        locked_first = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="openai", is_locked=True
+        )
+        locked_second = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="openai", is_locked=True
+        )
+        unlocked_first = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="openai", is_locked=False
+        )
+        unlocked_second = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="openai", is_locked=False
+        )
+        local_unlocked_first = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="llama_cpp", is_locked=False
+        )
+        local_unlocked_second = qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+            provider="llama_cpp", is_locked=False
+        )
+
+        self.assertEqual(locked_first, locked_second)
+        self.assertNotEqual(unlocked_first, unlocked_second)
+        self.assertEqual(local_unlocked_first, local_unlocked_second)
+        self.assertNotEqual(
+            qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+                provider="llama_cpp", system_prompt_input="cinematic"
+            ),
+            qwen_pe_node.QwenImagePERewriteNode.fingerprint_inputs(
+                provider="llama_cpp", system_prompt_input="documentary"
+            ),
+        )
+
+    def test_qwen_pe_frontend_separates_local_seed_and_cloud_cache_controls(self):
+        frontend = (
+            Path(__file__).resolve().parents[1] / "web" / "js" / "modules" / "node_setup.js"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("setSeedControlsVisible(node, seedWidget, isLocal);", frontend)
+        self.assertIn("linkedWidget.value = \"fixed\";", frontend)
+        self.assertIn("setWidgetVisible(node, lockWidget, !isLocal);", frontend)
+
+    def test_qwen_pe_additional_system_prompt_is_a_multiline_widget(self):
+        node_source = (
+            Path(__file__).resolve().parents[1] / "nodes" / "qwen_pe.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(
+            'IO.String.Input("system_prompt_input", multiline=True, default="")',
+            node_source,
+        )
+        self.assertNotIn(
+            'IO.String.Input("system_prompt_input", optional=True, force_input=True)',
+            node_source,
+        )
+
+    def test_dynamic_provider_model_id_is_not_rejected_by_static_combo(self):
+        self.assertTrue(qwen_pe_node.QwenImagePERewriteNode.validate_inputs(
+            provider="llama_cpp",
+            model_name="Qwen3.8-27B-Uncensored-Q4_K_M",
+        ))
+
+    def test_official_prompts_and_runtime_rules_are_available(self):
+        self.assertIn("# Image Prompt Rewriting Expert", qwen_pe.load_system_prompt("t2i"))
+        self.assertIn("# Edit Prompt Enhancer", qwen_pe.load_system_prompt("edit"))
+        system = qwen_pe.build_system_prompt("edit", 3, True)
+        self.assertIn("fully transparent background", system)
+        for index in range(1, 4):
+            self.assertIn(f"<image{index}>", system)
+        self.assertRegex(qwen_pe.prompt_fingerprint("reverse_t2i"), r"^[0-9a-f]{64}$")
+
+    def test_output_language_overrides_descriptive_prose_only(self):
+        chinese = qwen_pe.build_system_prompt("t2i", 0, False, "Chinese")
+        english = qwen_pe.build_system_prompt("edit", 1, False, "English")
+
+        self.assertIn("descriptive prose in `rewritten_prompt` in Chinese", chinese)
+        self.assertNotIn("description is always in English", chinese)
+        self.assertIn("Write all descriptive prose in English", english)
+        self.assertNotIn("User instruction is in Chinese", english)
+        self.assertIn("Language of the TEXT THAT WILL BE RENDERED", english)
+        with self.assertRaisesRegex(ValueError, "Unsupported output language"):
+            qwen_pe.build_system_prompt("t2i", 0, False, "Japanese")
+
+    def test_missing_official_language_section_fails_loudly(self):
+        with (
+            patch.object(qwen_pe, "load_system_prompt", return_value="template changed"),
+            self.assertRaisesRegex(RuntimeError, "language section was not found"),
+        ):
+            qwen_pe.build_system_prompt("t2i", 0, False, "Chinese")
+
+    def test_t2i_json_is_split_and_ratio_follow_defaults_empty(self):
+        raw = '```json\n{"rewritten_prompt":"A studio portrait.","wh_ratio":"2:3"}\n```'
+        self.assertEqual(
+            qwen_pe.parse_pe_response(raw, "t2i", 0),
+            {
+                "rewritten_prompt": "A studio portrait.",
+                "wh_ratio": "2:3",
+                "ratio_follow": "",
+            },
+        )
+
+    def test_edit_json_requires_all_multi_image_references(self):
+        valid = json.dumps({
+            "rewritten_prompt": "Use <image1> as the canvas and transfer the subject from <image2>.",
+            "wh_ratio": "",
+            "ratio_follow": "<image1>",
+        })
+        self.assertEqual(qwen_pe.parse_pe_response(valid, "edit", 2)["ratio_follow"], "<image1>")
+        missing = json.dumps({
+            "rewritten_prompt": "Edit <image1> only.",
+            "wh_ratio": "",
+            "ratio_follow": "<image1>",
+        })
+        with self.assertRaisesRegex(ValueError, "Image references"):
+            qwen_pe.parse_pe_response(missing, "edit", 2)
+
+    def test_ratio_fields_are_mutually_exclusive(self):
+        raw = json.dumps({
+            "rewritten_prompt": "Edit the image.",
+            "wh_ratio": "1:1",
+            "ratio_follow": "<image1>",
+        })
+        with self.assertRaisesRegex(ValueError, "cannot both"):
+            qwen_pe.parse_pe_response(raw, "edit", 1)
+
+    def test_transparency_format_preserves_quoted_text(self):
+        result = qwen_pe.format_transparent_prompt(
+            'A product on a white background with the label "white background"'
+        )
+        self.assertIn("on a transparent background", result)
+        self.assertIn('"white background"', result)
+        self.assertTrue(result.startswith("This is an RGBA image with transparency."))
+        self.assertTrue(result.endswith("The image has an alpha channel, and the background is transparent."))
+
+    def test_length_finish_reports_both_generation_and_context_limits(self):
+        response = Mock(
+            choices=[Mock(finish_reason="length")],
+            usage=Mock(prompt_tokens=12000, completion_tokens=24000),
+        )
+        with (
+            patch.object(qwen_pe, "configured_context_size", return_value=49152),
+            self.assertRaisesRegex(RuntimeError, "max_tokens=24000") as raised,
+        ):
+            qwen_pe.response_outputs(response, "edit", 1, False, "pe-edit", 24000)
+        self.assertIn("prompt_tokens=12000", str(raised.exception))
+        self.assertIn("completion_tokens=24000", str(raised.exception))
+        self.assertIn("configured_context=49152", str(raised.exception))
+
+    def test_reasoning_without_final_json_is_rejected(self):
+        response = Mock(
+            choices=[Mock(
+                finish_reason="stop",
+                message=Mock(content="", reasoning_content="hidden reasoning"),
+            )],
+            usage=None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "reasoning but no final JSON"):
+            qwen_pe.response_outputs(response, "t2i", 0, False, "pe-t2i", 24000)
+
+    def test_provider_length_finish_reports_available_usage(self):
+        metadata = {
+            "finish_reason": "length",
+            "usage": {"prompt_tokens": 120, "completion_tokens": 240},
+        }
+        with self.assertRaisesRegex(RuntimeError, "Increase max_tokens first") as raised:
+            qwen_pe.provider_response_outputs("partial", "", metadata, "t2i", 0, False, 24000)
+        self.assertIn("prompt_tokens=120", str(raised.exception))
+        self.assertIn("completion_tokens=240", str(raised.exception))
+
+    def test_reverse_t2i_builds_direct_image_conditioned_t2i_request(self):
+        prompt = qwen_pe.build_reverse_t2i_prompt("keep the label")
+        self.assertIn("keep the label", prompt)
+        self.assertIn("standalone text-to-image prompt", prompt)
+        system = qwen_pe.build_system_prompt(
+            "t2i", 0, False, "English", reverse_t2i=True
+        )
+        self.assertIn("Image-conditioned reverse prompting task", system)
+        self.assertIn("Input images are visual sources", system)
+        self.assertNotIn("There are no input images", system)
+        self.assertRegex(qwen_pe.prompt_fingerprint("reverse_t2i"), r"^[0-9a-f]{64}$")
+
+    def test_additional_system_prompt_is_between_official_template_and_runtime_rules(self):
+        system = qwen_pe.build_system_prompt(
+            "t2i",
+            0,
+            True,
+            "English",
+            additional_system_prompt="Use restrained cinematic lighting.",
+        )
+
+        additional = system.index("Additional system instructions:")
+        runtime_rule = system.index("Runtime image-reference rule:")
+        transparency_rule = system.index("User-selected output mode:")
+        precedence_rule = system.index("Mandatory runtime precedence:")
+        self.assertGreater(additional, system.index("# Image Prompt Rewriting Expert"))
+        self.assertIn("Use restrained cinematic lighting.", system)
+        self.assertLess(additional, runtime_rule)
+        self.assertLess(runtime_rule, transparency_rule)
+        self.assertLess(transparency_rule, precedence_rule)
+        self.assertTrue(system.endswith("code fence."))
+
+    def test_local_reverse_t2i_uses_t2i_and_vision_in_one_call(self):
+        final_response = Mock(
+            choices=[Mock(
+                finish_reason="stop",
+                message=Mock(
+                    content='{"rewritten_prompt":"A detailed red bottle.","wh_ratio":"2:3"}',
+                    reasoning_content="",
+                ),
+            )],
+            usage=None,
+        )
+        with (
+            patch.object(qwen_pe_node, "resolve_provider", return_value={"default_models": []}),
+            patch.object(
+                qwen_pe_node,
+                "_local_completion",
+                return_value=final_response,
+            ) as complete,
+        ):
+            result = qwen_pe_node.QwenImagePERewriteNode.execute(
+                user_prompt="keep the label",
+                task="reverse_t2i",
+                provider="llama_cpp",
+                model_name="",
+                t2i_model="t2i.gguf",
+                edit_model="edit.gguf",
+                vision_model="vision.gguf",
+                transparent_rgba=False,
+                output_language="English",
+                temperature=1.0,
+                max_tokens=24000,
+                is_locked=True,
+                seed=42,
+                thinking_level="auto",
+                local_unload_policy="after_run",
+                system_prompt_input="Use restrained cinematic lighting.",
+                images=[object()],
+            )
+        self.assertEqual(result, ("A detailed red bottle.", "2:3", ""))
+        complete.assert_called_once()
+        self.assertEqual(complete.call_args.args[0], "t2i.gguf")
+        self.assertEqual(complete.call_args.kwargs["vision_model"], "vision.gguf")
+        self.assertTrue(complete.call_args.args[3])
+        self.assertIn("Image-conditioned reverse prompting task", complete.call_args.args[1])
+        self.assertIn("Use restrained cinematic lighting.", complete.call_args.args[1])
+        self.assertLess(
+            complete.call_args.args[1].index("Additional system instructions:"),
+            complete.call_args.args[1].index("Runtime image-reference rule:"),
+        )
 
 
 if __name__ == "__main__":

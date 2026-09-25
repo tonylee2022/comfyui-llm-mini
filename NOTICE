@@ -6,3 +6,12 @@ Copyright (C) 2024 heshengtao <hst97@qq.com>
 
 comfyui_LLM_party is licensed under the GNU Affero General Public License v3.0.
 This project is distributed under the same license.
+
+This repository includes the official Qwen Image 2.1 prompt-rewrite system
+prompt templates in prompts/. They originate from:
+https://github.com/QwenLM/Qwen-Image-2.1/tree/main/prompt_rewrite/prompts
+
+The templates are distributed under the separate Qwen RESEARCH LICENSE
+AGREEMENT in LICENSE-QWEN-RESEARCH and are not relicensed under AGPL-3.0.
+Qwen is licensed under the Qwen RESEARCH LICENSE AGREEMENT, Copyright (c)
+2026 Hangzhou Tongyi Laboratory Technology Co., Ltd. All Rights Reserved.

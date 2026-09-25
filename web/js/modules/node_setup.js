@@ -17,6 +17,15 @@ export function setupNodeByType(node, nodeName) {
     setTimeout(() => refreshProviderWidgets(node), 50);
     setupApiChatModelTools(node);
     setupLocalUnloadPolicy(node);
+    setupChatLocalVisionBehavior(node);
+  }
+
+  if (nodeName === "LLMMiniQwenImagePERewrite") {
+    node.size = [320, node.computeSize()[1]];
+    setTimeout(() => refreshProviderWidgets(node), 50);
+    setupApiChatModelTools(node);
+    setupLocalUnloadPolicy(node);
+    setupQwenPeProviderBehavior(node);
   }
   
   if (nodeName === "LLMMiniLoadPersona") {
@@ -27,7 +36,7 @@ export function setupNodeByType(node, nodeName) {
     node.size = [300, node.computeSize()[1]];
   }
 
-  if (/(Image|Imagine|Imagen|NanoBanana)/.test(nodeName)) {
+  if (nodeName !== "LLMMiniQwenImagePERewrite" && /(Image|Imagine|Imagen|NanoBanana)/.test(nodeName)) {
     node.size = [300, node.computeSize()[1]];
   }
 
@@ -123,6 +132,24 @@ function setWidgetVisible(node, widget, visible) {
   node.setDirtyCanvas(true, true);
 }
 
+function setSeedControlsVisible(node, seedWidget, visible) {
+  setWidgetVisible(node, seedWidget, visible);
+  for (const linkedWidget of seedWidget?.linkedWidgets || []) {
+    const values = linkedWidget.options?.values;
+    const isGenerateControl = Array.isArray(values) && values.includes("fixed");
+    if (!visible && isGenerateControl) {
+      if (!Object.prototype.hasOwnProperty.call(linkedWidget, "__llmMiniLocalValue")) {
+        linkedWidget.__llmMiniLocalValue = linkedWidget.value;
+      }
+      linkedWidget.value = "fixed";
+    } else if (visible && Object.prototype.hasOwnProperty.call(linkedWidget, "__llmMiniLocalValue")) {
+      linkedWidget.value = linkedWidget.__llmMiniLocalValue;
+      delete linkedWidget.__llmMiniLocalValue;
+    }
+    setWidgetVisible(node, linkedWidget, visible);
+  }
+}
+
 function fitTranslationNodeHeight(node) {
   const applySize = () => {
     const width = node.size?.[0] || 300;
@@ -168,10 +195,94 @@ function setupLocalUnloadPolicy(node, afterVisibilityChange = null) {
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
 
+function setupQwenPeProviderBehavior(node) {
+  const seedWidget = findWidget(node, "seed");
+  const lockWidget = findWidget(node, "is_locked");
+  const thinkingWidget = findWidget(node, "thinking_level");
+  const outputLanguageWidget = findWidget(node, "output_language");
+  const providerModelWidget = findWidget(node, "model_name");
+  const localModelWidgets = ["t2i_model", "edit_model", "vision_model"].map((name) => findWidget(node, name));
+  if (outputLanguageWidget) {
+    const canonicalLanguages = ["Chinese", "English"];
+    const languageValues = t(canonicalLanguages, ["中文", "英文"]);
+    const canonicalize = (value) => ({ "中文": "Chinese", "英文": "English" })[value]
+      || (canonicalLanguages.includes(value) ? value : "English");
+    const localize = (value) => languageValues[canonicalLanguages.indexOf(canonicalize(value))];
+    outputLanguageWidget.options = outputLanguageWidget.options || {};
+    outputLanguageWidget.options.values = languageValues;
+    outputLanguageWidget.value = localize(outputLanguageWidget.value);
+    outputLanguageWidget.serializeValue = () => canonicalize(outputLanguageWidget.value);
+  }
+  const cloudThinking = ["auto", "disabled", "low", "medium", "high"];
+  const localThinking = ["enabled", "disabled"];
+  const thinkingLabels = {
+    auto: t("Auto", "自动"),
+    enabled: t("Enabled", "开启思考"),
+    disabled: t("Disabled", "关闭思考"),
+    low: t("Low", "低"),
+    medium: t("Medium", "中"),
+    high: t("High", "高"),
+  };
+  const thinkingAliases = {
+    "自动": "auto",
+    "开启思考": "enabled",
+    "关闭思考": "disabled",
+    "禁用": "disabled",
+    "低": "low",
+    "中": "medium",
+    "高": "high",
+    Auto: "auto",
+    Enabled: "enabled",
+    Disabled: "disabled",
+    Low: "low",
+    Medium: "medium",
+    High: "high",
+  };
+  const canonicalThinking = (value) => thinkingAliases[value]
+    || ([...cloudThinking, ...localThinking].includes(value) ? value : "auto");
+  const updateThinkingOptions = (isLocal) => {
+    if (!thinkingWidget) return;
+    let current = canonicalThinking(thinkingWidget.value);
+    if (isLocal) {
+      current = current === "disabled" ? "disabled" : "enabled";
+    } else if (current === "enabled") {
+      current = "auto";
+    }
+    const options = isLocal ? localThinking : cloudThinking;
+    thinkingWidget.options = thinkingWidget.options || {};
+    thinkingWidget.options.values = options.map((value) => thinkingLabels[value]);
+    thinkingWidget.value = thinkingLabels[current];
+    thinkingWidget.serializeValue = () => canonicalThinking(thinkingWidget.value);
+  };
+  const previousProviderChanged = node.__llmMiniProviderChanged;
+  node.__llmMiniProviderChanged = (provider) => {
+    if (previousProviderChanged) previousProviderChanged(provider);
+    const isLocal = provider === "llama_cpp";
+    updateThinkingOptions(isLocal);
+    setSeedControlsVisible(node, seedWidget, isLocal);
+    setWidgetVisible(node, lockWidget, !isLocal);
+    setWidgetVisible(node, providerModelWidget, !isLocal);
+    for (const widget of localModelWidgets) setWidgetVisible(node, widget, isLocal);
+    for (const widget of node.__llmMiniModelToolWidgets || []) setWidgetVisible(node, widget, !isLocal);
+  };
+  node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
+}
+
+function setupChatLocalVisionBehavior(node) {
+  const visionWidget = findWidget(node, "vision_model");
+  if (!visionWidget) return;
+  const previousProviderChanged = node.__llmMiniProviderChanged;
+  node.__llmMiniProviderChanged = (provider) => {
+    if (previousProviderChanged) previousProviderChanged(provider);
+    setWidgetVisible(node, visionWidget, provider === "llama_cpp");
+  };
+  node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
+}
+
 function updateChatNodesForProvider(node, provider, models) {
   const nodes = node.graph && node.graph._nodes ? node.graph._nodes : [node];
   for (const item of nodes) {
-    if (!item || item.comfyClass !== "LLMMiniApiChat") continue;
+    if (!item || !["LLMMiniApiChat", "LLMMiniQwenImagePERewrite"].includes(item.comfyClass)) continue;
     const providerWidget = findWidget(item, "provider");
     if (providerWidget && Array.isArray(providerWidget.__llmMiniProviders)) {
       const cachedProvider = providerWidget.__llmMiniProviders.find((entry) => entry && entry.id === provider);
@@ -179,7 +290,7 @@ function updateChatNodesForProvider(node, provider, models) {
     }
     if (providerWidget && providerWidget.value === provider) {
       updateCombo(item, "model_name", models);
-      item.size = [300, item.computeSize()[1]];
+      item.size = [item.comfyClass === "LLMMiniQwenImagePERewrite" ? 320 : 300, item.computeSize()[1]];
     }
   }
 }
@@ -200,7 +311,7 @@ function setupApiChatModelTools(node) {
   node.__llmMiniModelToolsReady = true;
 
   const label = t("Refresh & Configure Model List", "刷新并配置模型列表");
-  node.addWidget("button", label, label, async () => {
+  const refreshButton = node.addWidget("button", label, label, async () => {
     const provider = currentChatProvider(node);
     if (!provider) {
       alert(t("Please select a provider first.", "请先选择一个提供商。"));
@@ -242,7 +353,7 @@ function setupApiChatModelTools(node) {
   customModelInput.serializeValue = () => undefined;
 
   const addModelLabel = t("Add Custom Model", "添加自定义模型");
-  node.addWidget("button", addModelLabel, addModelLabel, async () => {
+  const addModelButton = node.addWidget("button", addModelLabel, addModelLabel, async () => {
     const provider = currentChatProvider(node);
     if (!provider) {
       alert(t("Please select a provider first.", "请先选择一个提供商。"));
@@ -283,5 +394,7 @@ function setupApiChatModelTools(node) {
     }
   });
 
-  node.size = [300, node.computeSize()[1]];
+  node.__llmMiniModelToolWidgets = [refreshButton, customModelInput, addModelButton];
+
+  node.size = [node.comfyClass === "LLMMiniQwenImagePERewrite" ? 320 : 300, node.computeSize()[1]];
 }

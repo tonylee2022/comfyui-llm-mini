@@ -26,14 +26,15 @@ def normalize_chat_kwargs(kwargs: dict) -> dict:
 
 
 def apply_llama_cpp_thinking_level(kwargs: dict, thinking_level: str) -> dict:
-    """将节点的禁用思考选项转换为 llama-server 官方请求参数。"""
+    """将节点的思考开关转换为 llama-server 官方请求参数。"""
     result = dict(kwargs)
-    if thinking_level != "disabled":
+    if thinking_level not in {"enabled", "disabled"}:
         return result
-    result["reasoning_effort"] = "none"
+    if thinking_level == "disabled":
+        result["reasoning_effort"] = "none"
     extra_body = dict(result.get("extra_body") or {})
     chat_template_kwargs = dict(extra_body.get("chat_template_kwargs") or {})
-    chat_template_kwargs["enable_thinking"] = False
+    chat_template_kwargs["enable_thinking"] = thinking_level == "enabled"
     extra_body["chat_template_kwargs"] = chat_template_kwargs
     result["extra_body"] = extra_body
     return result
@@ -47,6 +48,22 @@ def validate_llama_cpp_final_text(response_text: str, reasoning: str) -> None:
             "llama.cpp returned reasoning but no final response. Set Thinking Level to Disabled or increase Max Tokens."
         )
     raise RuntimeError("llama.cpp returned an empty response.")
+
+
+def _completion_metadata(response) -> dict:
+    """提取兼容 OpenAI Chat Completions 的截断与 Token 统计信息。"""
+    choices = getattr(response, "choices", None) or []
+    choice = choices[0] if choices else None
+    usage = getattr(response, "usage", None)
+    metadata = {"finish_reason": getattr(choice, "finish_reason", None)}
+    usage_data = {}
+    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = getattr(usage, name, None)
+        if value is not None:
+            usage_data[name] = value
+    if usage_data:
+        metadata["usage"] = usage_data
+    return metadata
 
 
 def _history_without_base64_images(messages: list[dict], strip_images: bool = True) -> list[dict]:
@@ -271,7 +288,7 @@ class ApiChatClient:
                 response_text = response_text.replace(match.group(0), "").strip()
         return reasoning, response_text
 
-    def send(self, user_prompt: str, system_prompt: str, temperature: float, max_tokens: int, history_json: str = "", image=None, image_url: str = "", stream: bool = False, extra_parameters: dict | None = None, thinking_level: str = "auto", retain_images_in_history: bool = False, local_unload_policy: str = "inherit", video=None) -> tuple[str, str, str]:
+    def send(self, user_prompt: str, system_prompt: str, temperature: float, max_tokens: int, history_json: str = "", image=None, image_url: str = "", stream: bool = False, extra_parameters: dict | None = None, thinking_level: str = "auto", retain_images_in_history: bool = False, local_unload_policy: str = "inherit", video=None, return_metadata: bool = False, local_vision_model: str = ""):
         extra_parameters = self._prepare_extra_parameters(extra_parameters, thinking_level)
         api_key, base_url, oauth_provider, backend = self._resolve_credentials()
         if backend == "gemini" and thinking_level:
@@ -284,6 +301,7 @@ class ApiChatClient:
         video_data = video_input_to_base64(video) if video is not None else ""
         messages = self._build_messages(system_prompt, user_prompt, history_json, image, image_url, video_data)
         api_reasoning = ""
+        response_metadata = {}
         
         if backend == "llama_cpp":
             from openai import OpenAI
@@ -299,10 +317,21 @@ class ApiChatClient:
                 and any(item.get("type") == "input_video" for item in message.get("content", []))
                 for message in messages
             )
-            with RUNTIME.model_session(self.model_name, local_unload_policy, has_images=has_images, has_video=has_video) as (local_base_url, local_api_key):
+            selected_vision = str(local_vision_model or "").strip()
+            if selected_vision.lower() in {"none", "(none)"}:
+                selected_vision = ""
+            if (has_images or has_video) and not selected_vision:
+                raise RuntimeError(
+                    "Select a local llama.cpp vision model (mmproj) when Chat contains images or video."
+                )
+            runtime_model = RUNTIME.ensure_model_profile(
+                self.model_name,
+                selected_vision if (has_images or has_video) else "",
+            )
+            with RUNTIME.model_session(runtime_model, local_unload_policy, has_images=has_images, has_video=has_video) as (local_base_url, local_api_key):
                 client = OpenAI(api_key=local_api_key, base_url=local_base_url)
                 response = client.chat.completions.create(
-                    **normalize_chat_kwargs({"model": self.model_name, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": stream, **extra_parameters})
+                    **normalize_chat_kwargs({"model": runtime_model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": stream, **extra_parameters})
                 )
                 if stream:
                     content_chunks = []
@@ -318,6 +347,7 @@ class ApiChatClient:
                     response_text = "".join(content_chunks)
                     api_reasoning = "".join(reasoning_chunks)
                 else:
+                    response_metadata = _completion_metadata(response)
                     message = response.choices[0].message
                     response_text = message.content or ""
                     api_reasoning = getattr(message, "reasoning_content", None) or ""
@@ -347,6 +377,7 @@ class ApiChatClient:
                 response_text = "".join(content_chunks)
                 api_reasoning = "".join(reasoning_chunks)
             else:
+                response_metadata = _completion_metadata(response)
                 message = response.choices[0].message
                 response_text = message.content or ""
                 api_reasoning = getattr(message, "reasoning_content", None) or ""
@@ -356,4 +387,5 @@ class ApiChatClient:
             validate_llama_cpp_final_text(response_text, reasoning)
         messages.append({"role": "assistant", "content": response_text})
         output_messages = _history_without_base64_images(messages, strip_images=not retain_images_in_history)
-        return response_text, json.dumps(output_messages, ensure_ascii=False, indent=2), reasoning
+        result = (response_text, json.dumps(output_messages, ensure_ascii=False, indent=2), reasoning)
+        return (*result, response_metadata) if return_metadata else result

@@ -4,6 +4,7 @@
     "inputs": {
       "provider": { "name": "提供商" },
       "model_name": { "name": "模型" },
+      "vision_model": { "name": "本地视觉模型", "tooltip": "仅用于 llama.cpp；聊天包含图像或视频时，选择要与主模型配合使用的 mmproj。" },
       "system_prompt": { "name": "系统提示词" },
       "user_prompt": { "name": "用户提示词" },
       "history_json": { "name": "历史记录 JSON" },
@@ -12,7 +13,7 @@
       "is_locked": { "name": "锁定缓存", "tooltip": "开启时相同输入不会重复执行；关闭时每次都会重新请求。" },
       "retain_images_in_history": { "name": "历史保留图像", "tooltip": "默认关闭，以避免 Base64 图像使历史记录和工作流文件过大。" },
       "system_prompt_input": { "name": "加载人格面具" },
-      "thinking_level": { "name": "思考级别" },
+      "thinking_level": { "name": "思考级别", "tooltip": "本地模型可开启或关闭思考；非本地模型沿用 API Chat 的自动、禁用、低、中、高选项。" },
       "images": { "name": "参考图像", "tooltip": "可选参考图（支持多张图或图像批次）。连接后会自动增加新的图像输入。" },
       "video": { "name": "参考视频", "tooltip": "可选视频输入，仅用于实际声明支持视频的 llama.cpp 模型。" },
       "image_url": { "name": "图像 URL" },
@@ -49,6 +50,33 @@
     },
     "outputs": {
       "0": { "name": "文本" }
+    }
+  },
+  "LLMMiniQwenImagePERewrite": {
+    "display_name": "Qwen Image 2.1 提示词改写",
+    "inputs": {
+      "system_prompt_input": { "name": "追加系统提示词", "tooltip": "输入额外系统要求；内容会追加到官方模板之后，节点的结构化输出和图像引用规则仍最后生效。" },
+      "user_prompt": { "name": "用户提示词" },
+      "task": { "name": "任务" },
+      "provider": { "name": "提供商", "tooltip": "沿用 API Chat 中已配置并支持聊天的提供商。" },
+      "model_name": { "name": "非本地模型" },
+      "t2i_model": { "name": "本地 T2I 模型", "tooltip": "从整个 LLM 目录发现的主 GGUF；用于 t2i，以及搭配视觉模型执行单阶段 reverse_t2i。" },
+      "edit_model": { "name": "本地 Edit 模型", "tooltip": "从整个 LLM 目录发现的主 GGUF；仅用于 edit。" },
+      "vision_model": { "name": "本地视觉模型", "tooltip": "从整个 LLM 目录发现的 mmproj GGUF；由用户选择与 Edit 主模型组合。" },
+      "images": { "name": "参考图像", "tooltip": "edit 和 reverse_t2i 必须连接图像；t2i 只接受文字。" },
+      "transparent_rgba": { "name": "透明 RGBA", "tooltip": "在系统约束和最终提示词中加入 alpha 通道及透明背景要求。" },
+      "output_language": { "name": "输出语言", "tooltip": "选择改写提示词描述文字使用中文或英文；不会翻译图片中要求保留的原文。" },
+      "temperature": { "name": "温度" },
+      "max_tokens": { "name": "最大输出 Token" },
+      "is_locked": { "name": "锁定缓存", "tooltip": "仅用于非本地模型。开启时相同输入不会重复请求；关闭时每次都会重新请求并可能产生费用。" },
+      "seed": { "name": "随机种", "tooltip": "仅在 llama.cpp 本地模式下发送，并保留生成后控制；选择非本地提供商时两者都会隐藏。" },
+      "thinking_level": { "name": "思考级别" },
+      "local_unload_policy": { "name": "本地模型卸载策略" }
+    },
+    "outputs": {
+      "0": { "name": "改写提示词" },
+      "1": { "name": "宽高比" },
+      "2": { "name": "跟随图像比例" }
     }
   },
   "LLMMiniOpenAIImage": {
