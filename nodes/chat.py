@@ -115,7 +115,7 @@ class ApiChatNode(IO.ComfyNode):
                 IO.String.Input("system_prompt", multiline=True, default=""),
                 IO.String.Input("user_prompt", multiline=True, default=""),
                 IO.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.1),
-                IO.Int.Input("max_tokens", default=2048, min=1, max=128000, step=128),
+                IO.Int.Input("max_tokens", default=4096, min=1, max=128000, step=1),
                 IO.Boolean.Input("is_locked", default=True),
                 IO.Combo.Input(
                     "local_unload_policy",
@@ -151,7 +151,7 @@ class ApiChatNode(IO.ComfyNode):
         return _chat_fingerprint(is_locked)
 
     @classmethod
-    def execute(cls, system_prompt_input="", history_json="", images=None, video=None, provider=None, model_name=None, vision_model=NO_LOCAL_VISION_MODEL, system_prompt="", user_prompt="", temperature=0.7, max_tokens=2048, is_locked=True, local_unload_policy="after_run", retain_images_in_history=False, thinking_level="auto", image_url="", stream=False, unique_id=None):
+    def execute(cls, system_prompt_input="", history_json="", images=None, video=None, provider=None, model_name=None, vision_model=NO_LOCAL_VISION_MODEL, system_prompt="", user_prompt="", temperature=0.7, max_tokens=4096, is_locked=True, local_unload_policy="after_run", retain_images_in_history=False, thinking_level="auto", image_url="", stream=False, unique_id=None):
         node_id = get_unique_id(cls, unique_id)
         try:
             with StatusUpdater(node_id, f"Chatting ({provider})"):
