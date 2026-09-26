@@ -238,11 +238,19 @@ def refresh_oauth_token(provider: str) -> str | None:
     payload = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
     if client_secret:
         payload["client_secret"] = client_secret
-    response = requests.post(token_url, data=payload, timeout=20)
+    try:
+        response = requests.post(token_url, data=payload, timeout=20)
+    except requests.RequestException as exc:
+        logger.error(f"OAuth refresh request failed for {provider}: {exc}")
+        return None
     if response.status_code != 200:
         logger.error(f"OAuth refresh failed for {provider}: HTTP {response.status_code} {response.text}")
         return None
-    token_data = response.json()
+    try:
+        token_data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.error(f"OAuth refresh failed for {provider}: invalid token response ({exc})")
+        return None
     access_token = token_data.get("access_token") or token_data.get("accessToken")
     if not access_token:
         logger.error(f"OAuth refresh failed for {provider}: response did not include access_token")
