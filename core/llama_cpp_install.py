@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 import threading
 from pathlib import Path
 from typing import Any
 
-from .llama_cpp import PRIVATE_RUNTIME_CONFIG, PRIVATE_RUNTIME_ROOT, RUNTIME, LlamaCppConflictError
+from .llama_cpp import PRIVATE_RUNTIME_ROOT, RUNTIME, LlamaCppConflictError
 
 try:
     from .. import llama_cpp_setup
@@ -16,14 +15,8 @@ except ImportError:
 
 
 def _private_runtime_metadata() -> dict[str, str]:
-    try:
-        payload = json.loads(PRIVATE_RUNTIME_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, TypeError, json.JSONDecodeError):
-        return {}
-    return {
-        key: str(payload.get(key, "") or "")
-        for key in ("tag", "commit", "backend", "source")
-    }
+    payload = llama_cpp_setup.runtime_metadata()
+    return {key: payload.get(key, "") for key in ("tag", "build_tag", "commit", "backend", "source")} if payload else {}
 
 
 def _safe_error(exc: Exception) -> str:
@@ -57,7 +50,6 @@ class LlamaCppInstallManager:
     def plan(self, backend: str = "auto") -> dict[str, Any]:
         plan = llama_cpp_setup.install_runtime(
             backend,
-            offline=False,
             force=True,
             dry_run=True,
             jobs=max(1, min(16, os.cpu_count() or 1)),
@@ -68,10 +60,10 @@ class LlamaCppInstallManager:
             "installed": (PRIVATE_RUNTIME_ROOT / "installed").is_dir(),
         }
 
-    def status(self, backend: str = "auto") -> dict[str, Any]:
+    def status(self, backend: str = "auto", refresh: bool = False) -> dict[str, Any]:
         with self._lock:
             state = dict(self._state)
-        if state.get("plan"):
+        if state["state"] == "running" or (state.get("plan") and not refresh):
             return state
         try:
             state["plan"] = self.plan(backend)
@@ -79,10 +71,12 @@ class LlamaCppInstallManager:
             state["plan"] = {"error": _safe_error(exc)}
         return state
 
-    def start(self, backend: str = "auto") -> dict[str, Any]:
+    def start(self, backend: str = "auto", expected_commit: str = "") -> dict[str, Any]:
         if backend not in {"auto", "cuda", "vulkan", "metal", "cpu"}:
             raise ValueError("backend must be auto, cuda, vulkan, metal, or cpu.")
         plan = self.plan(backend)
+        if expected_commit and expected_commit != plan["commit"]:
+            raise LlamaCppConflictError("目标版本已变化，请重新确认")
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise LlamaCppConflictError("A llama.cpp installation or upgrade is already running.")
@@ -98,7 +92,7 @@ class LlamaCppInstallManager:
             try:
                 self._thread = threading.Thread(
                     target=self._run,
-                    args=(backend,),
+                    args=(backend, plan),
                     daemon=True,
                     name="llm-mini-llama-install",
                 )
@@ -113,16 +107,16 @@ class LlamaCppInstallManager:
             self._state["phase"] = phase
             self._state["message"] = message
 
-    def _run(self, backend: str) -> None:
+    def _run(self, backend: str, plan: dict) -> None:
         try:
             RUNTIME.stop()
             result = llama_cpp_setup.install_runtime(
                 backend,
-                offline=False,
                 force=True,
                 dry_run=False,
                 jobs=max(1, min(16, os.cpu_count() or 1)),
                 progress=self._set_progress,
+                expected=plan,
             )
             with self._lock:
                 completed_plan = dict(self._state.get("plan") or {})
@@ -133,7 +127,7 @@ class LlamaCppInstallManager:
                 self._state.update({
                     "state": "succeeded",
                     "phase": "complete",
-                    "message": "llama.cpp 节点私有运行时安装完成。",
+                    "message": "llama.cpp 私有运行时已切换。",
                     "error": "",
                     "result": result,
                     "plan": completed_plan,
@@ -143,7 +137,7 @@ class LlamaCppInstallManager:
                 self._state.update({
                     "state": "failed",
                     "phase": "failed",
-                    "message": "llama.cpp 安装或升级失败，原运行时未被覆盖。",
+                    "message": "llama.cpp 运行时切换失败。",
                     "error": _safe_error(exc),
                     "result": {},
                 })

@@ -5,7 +5,7 @@ from uuid import uuid4
 from comfy_api.latest import IO
 
 from ..core.config import chat_provider_names, resolve_provider
-from ..core.llama_cpp import RUNTIME, llama_cpp_settings
+from ..core.llama_cpp import RUNTIME, UNLOAD_POLICIES, llama_cpp_settings
 from ..core.media import tensor_to_data_uri
 from ..core.qwen_pe import (
     build_system_prompt,
@@ -19,7 +19,7 @@ from ..core.status import StatusUpdater, get_unique_id
 from ..providers.openai_compatible import ApiChatClient, apply_llama_cpp_thinking_level, normalize_chat_kwargs
 
 
-LOCAL_UNLOAD_POLICIES = ["after_run", "keep_warm", "idle"]
+LOCAL_UNLOAD_POLICIES = list(UNLOAD_POLICIES[1:])
 MISSING_T2I_MODEL = "(no local T2I PE GGUF found)"
 MISSING_EDIT_MODEL = "(no local Edit PE GGUF found)"
 MISSING_VISION_MODEL = "(no local PE mmproj found)"

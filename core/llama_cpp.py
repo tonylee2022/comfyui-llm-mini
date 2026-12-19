@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import platform
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,11 +27,14 @@ from typing import Any, Iterator
 
 import requests
 
+from .comfy_unload import ComfyUnload
 from .config import load_ini, save_ini
 from .interrupt import check_interrupted
 
 
+logger = logging.getLogger("LLMMini")
 LLAMA_CPP_PROVIDER = "llama_cpp"
+ROUTER_FLAGS = ("--models-dir", "--models-max", "--models-preset", "--jinja", "--no-webui")
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_RUNTIME_ROOT = PACKAGE_ROOT / "runtime" / "llama_cpp"
 PRIVATE_RUNTIME_CONFIG = PRIVATE_RUNTIME_ROOT / "runtime_config.json"
@@ -41,7 +46,8 @@ UNLOAD_INHERIT = "inherit"
 UNLOAD_AFTER_RUN = "after_run"
 UNLOAD_KEEP_WARM = "keep_warm"
 UNLOAD_IDLE = "idle"
-UNLOAD_POLICIES = (UNLOAD_INHERIT, UNLOAD_AFTER_RUN, UNLOAD_KEEP_WARM, UNLOAD_IDLE)
+UNLOAD_COMFY = "comfy"
+UNLOAD_POLICIES = (UNLOAD_INHERIT, UNLOAD_AFTER_RUN, UNLOAD_KEEP_WARM, UNLOAD_IDLE, UNLOAD_COMFY)
 MEMORY_AUTO = "auto"
 MEMORY_KEEP = "keep"
 MEMORY_POLICIES = (MEMORY_AUTO, MEMORY_KEEP)
@@ -391,9 +397,35 @@ def _catalog_id(path: Path, model_root: Path, used_ids: set[str]) -> str:
     return model_id
 
 
+def _is_lora_gguf(path: Path) -> bool:
+    """Read only the beginning of GGUF metadata, never map model tensors."""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(65536)
+    except OSError:
+        header = b""
+    if header.startswith(b"GGUF"):
+        def string_field(key: bytes) -> bytes:
+            # GGUF v2/v3 string keys and values have uint64 lengths. Type 8 is STRING.
+            prefix = struct.pack("<Q", len(key)) + key + struct.pack("<I", 8)
+            start = header.find(prefix, 24)
+            if start < 0:
+                return b""
+            start += len(prefix)
+            length = int.from_bytes(header[start:start + 8], "little")
+            return header[start + 8:start + 8 + length].lower()
+
+        adapter = string_field(b"adapter.type")
+        if adapter:
+            return adapter == b"lora"
+        if string_field(b"general.type") == b"model":
+            return False
+    return bool(re.search(r"(?:^|[-_. ])lora(?:[-_. ]|$)", path.stem, re.IGNORECASE))
+
+
 def discover_llama_cpp_model_catalog(model_root: Path) -> dict[str, list[dict[str, str]]]:
-    """扫描整个 LLM 目录，分别返回主 GGUF 与视觉投影文件。"""
-    catalog: dict[str, list[dict[str, str]]] = {"main": [], "vision": []}
+    """扫描整个 LLM 目录，分别返回主模型、视觉投影和 LoRA。"""
+    catalog: dict[str, list[dict[str, str]]] = {"main": [], "vision": [], "lora": []}
     if not model_root.is_dir():
         return catalog
 
@@ -409,6 +441,12 @@ def discover_llama_cpp_model_catalog(model_root: Path) -> dict[str, list[dict[st
             continue
         shard = re.search(r"-(\d{5})-of-(\d{5})$", path.stem, re.IGNORECASE)
         if shard and shard.group(1) != "00001":
+            continue
+        if _is_lora_gguf(path):
+            relative = path.relative_to(model_root).as_posix()
+            resolved = path.resolve()
+            if resolved.is_relative_to(model_root.resolve()):
+                catalog["lora"].append({"id": relative, "path": str(resolved), "relative_path": relative})
             continue
         catalog["main"].append({
             "id": _catalog_id(path, model_root, used_main_ids),
@@ -470,6 +508,8 @@ def write_llama_cpp_model_preset(
         ])
         if entry["mmproj"]:
             lines.append(f"mmproj = {entry['mmproj']}")
+        if entry.get("lora"):
+            lines.append(f"lora = {entry['lora']}")
         config_id = entry.get("config_id", entry["alias"])
         append_runtime_options(model_configs.get(config_id, {}))
         used_config_ids.add(config_id)
@@ -549,7 +589,7 @@ def environment_check() -> dict[str, Any]:
         cuda_home = "/usr/local/cuda"
     gpu_info = _command_output([nvidia_smi, "--query-gpu=name,compute_cap", "--format=csv,noheader"], 5) if nvidia_smi else ""
     executable_env = _executable_environment(executable_spec) if executable_spec else None
-    version = _command_output([str(executable), "--version"], 5, env=executable_env, cwd=executable.parent).splitlines()[0] if executable else ""
+    version = _command_output([str(executable), "--version"], 5, env=executable_env, cwd=executable.parent).partition("\n")[0] if executable else ""
     help_text = _command_output([str(executable), "--help"], 10, env=executable_env, cwd=executable.parent) if executable else ""
     model_root = settings.model_root
     gguf_count = 0
@@ -578,7 +618,7 @@ def environment_check() -> dict[str, Any]:
         "private_runtime_dir": str(PRIVATE_RUNTIME_ROOT),
         "private_runtime_installed": bool(_private_runtime_spec()),
         "version": version,
-        "router_capable": bool(help_text and all(flag in help_text for flag in ("--models-dir", "--models-max", "--models-preset"))),
+        "router_capable": all(flag in help_text for flag in ROUTER_FLAGS),
         "models_dir": str(model_root),
         "models_dir_exists": model_root.is_dir(),
         "gguf_count": gguf_count,
@@ -586,11 +626,14 @@ def environment_check() -> dict[str, Any]:
     }
 
 
-def install_help(backend: str = "auto", shell: str = "auto", ref: str = "master") -> dict[str, Any]:
+def install_help(backend: str = "auto", shell: str = "auto", ref: str = "latest") -> dict[str, Any]:
     if backend not in {"auto", "cuda", "cpu"}:
         raise ValueError("backend must be auto, cuda, or cpu.")
     if shell not in {"auto", "bash", "powershell"}:
         raise ValueError("shell must be auto, bash, or powershell.")
+    if ref == "latest":
+        from .llama_cpp_release import latest_release
+        ref = latest_release()["tag"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", ref) or ".." in ref:
         raise ValueError("ref contains unsupported characters.")
     check = environment_check()
@@ -672,6 +715,8 @@ class LlamaCppRuntime:
         self._token = ""
         self._log_tail: deque[str] = deque(maxlen=80)
         self._active: dict[str, int] = {}
+        self._managed: set[str] = set()
+        self.comfy_unload = ComfyUnload(self)
         self._model_locks: dict[str, threading.Lock] = {}
         self._timers: dict[str, threading.Timer] = {}
         self._deferred_policies: dict[str, set[str]] = {}
@@ -679,6 +724,10 @@ class LlamaCppRuntime:
         self._maintenance = False
         self._dynamic_profiles: dict[str, dict[str, str]] = {}
         self._dynamic_model_root = ""
+
+    @property
+    def has_managed_models(self) -> bool:
+        return bool(self._managed) and self.running
 
     @property
     def running(self) -> bool:
@@ -715,7 +764,7 @@ class LlamaCppRuntime:
             [str(executable_spec.path), "--help"], 10,
             env=_executable_environment(executable_spec), cwd=executable_spec.path.parent,
         )
-        if any(flag not in help_text for flag in ("--models-dir", "--models-max", "--models-preset")):
+        if any(flag not in help_text for flag in ROUTER_FLAGS):
             raise LlamaCppError("The configured llama-server does not support router model presets. Please install a current llama.cpp build.")
         return executable_spec, help_text
 
@@ -725,6 +774,7 @@ class LlamaCppRuntime:
                 raise LlamaCppConflictError("llama.cpp runtime maintenance is in progress.")
             if self.running:
                 return self.status(include_models=False)
+            self._managed.clear()
             settings = llama_cpp_settings()
             model_root_key = str(settings.model_root)
             if self._dynamic_model_root and self._dynamic_model_root != model_root_key:
@@ -807,6 +857,7 @@ class LlamaCppRuntime:
         self._port = 0
         self._token = ""
         self._active.clear()
+        self._managed.clear()
         self._deferred_policies.clear()
         for timer in self._timers.values():
             timer.cancel()
@@ -876,6 +927,11 @@ class LlamaCppRuntime:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         self.start()
+        return self._request_running(method, path, **kwargs)
+
+    def _request_running(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        if not self.running:
+            raise LlamaCppError("llama-server is not running.")
         url = self.base_url + path.lstrip("/")
         try:
             response = requests.request(method, url, headers=self._headers(), timeout=kwargs.pop("timeout", 30), **kwargs)
@@ -916,8 +972,10 @@ class LlamaCppRuntime:
             entry = self._dynamic_profiles.get(str(model or "").strip())
             return entry.get("config_id", model) if entry else model
 
-    def ensure_model_profile(self, model: str, vision_model: str = "") -> str:
-        """按选择项注册运行预设；视觉组合只在第一次实际使用时创建。"""
+    def ensure_model_profile(
+        self, model: str, vision_model: str = "", lora_model: str = "", *, require_same_vision_folder: bool = False,
+    ) -> str:
+        """按需注册主模型、视觉投影与 LoRA 的组合，权重随请求发送。"""
         model = str(model or "").strip()
         vision_model = str(vision_model or "").strip()
         if not model:
@@ -929,20 +987,33 @@ class LlamaCppRuntime:
         main = next((item for item in catalog["main"] if item["id"] == model), None)
         if main is None:
             raise ValueError(f"Selected local llama.cpp main model was not found: {model}")
-        if not vision_model:
+        if not vision_model and not lora_model:
             return main["id"]
 
         vision = next((item for item in catalog["vision"] if item["id"] == vision_model), None)
-        if vision is None:
+        if vision_model and vision is None:
             raise ValueError(f"Selected local llama.cpp vision model was not found: {vision_model}")
-        digest = hashlib.sha256(
-            f"{main['relative_path']}\0{vision['relative_path']}".encode("utf-8")
-        ).hexdigest()[:16]
+        if vision and require_same_vision_folder:
+            if Path(vision["relative_path"]).parent != Path(main["relative_path"]).parent:
+                raise ValueError(
+                    f"API Chat requires a vision model (mmproj) in the same folder as {model}. "
+                    f"Refresh the model list and reselect the vision model instead of {vision_model}."
+                )
+        lora = next((item for item in catalog["lora"] if item["id"] == lora_model), None)
+        if lora_model and lora is None:
+            raise ValueError(f"Selected local llama.cpp LoRA was not found: {lora_model}")
+        if lora and re.search(r"[,\r\n]", lora["path"]):
+            raise ValueError("LoRA paths cannot contain commas or line breaks.")
+        identity = [main["relative_path"], vision["relative_path"] if vision else ""]
+        if lora:
+            identity.append(lora["relative_path"])
+        digest = hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:16]
         alias = f"{RUNTIME_MODEL_ALIAS_PREFIX}{digest}"
         entry = {
             "alias": alias,
             "model": main["path"],
-            "mmproj": vision["path"],
+            "mmproj": vision["path"] if vision else "",
+            "lora": lora["path"] if lora else "",
             "config_id": main["id"],
         }
 
@@ -989,8 +1060,9 @@ class LlamaCppRuntime:
                 return
             import comfy.model_management as model_management
 
-            model_management.unload_all_models()
-            model_management.soft_empty_cache()
+            with self.comfy_unload.suspended():
+                model_management.unload_all_models()
+                model_management.soft_empty_cache()
         except Exception:
             return
 
@@ -1001,7 +1073,11 @@ class LlamaCppRuntime:
         with self._lock:
             model_lock = self._model_locks.setdefault(model, threading.Lock())
         with model_lock:
-            return self._load_model_locked(model, memory_policy)
+            record = self._load_model_locked(model, memory_policy)
+            with self._lock:
+                if not self._active.get(model):
+                    self._managed.discard(model)
+            return record
 
     def _load_model_locked(self, model: str, memory_policy: str | None = None) -> dict[str, Any]:
         record = self._model(model, reload=True)
@@ -1033,12 +1109,52 @@ class LlamaCppRuntime:
         if not model:
             raise ValueError("Model ID cannot be empty.")
         with self._lock:
-            if manual and self._active.get(model, 0):
-                raise LlamaCppConflictError(f"Cannot unload {model} while requests are active.")
+            loading = self._model_locks.get(model)
+            if self._active.get(model, 0) or (loading and loading.locked()):
+                if manual:
+                    raise LlamaCppConflictError(f"Cannot unload {model} while requests are active.")
+                return
+            if not self.running:
+                return
+            self._request_running("POST", "models/unload", json={"model": model}, timeout=5)
+            self._managed.discard(model)
             timer = self._timers.pop(model, None)
             if timer:
                 timer.cancel()
-        self._request("POST", "models/unload", json={"model": model}, timeout=30)
+
+    def release_idle_models(self, *, manual: bool, enough=None) -> bool:
+        """Only touch this running router. Include hidden vision and LoRA profiles."""
+        def states():
+            data = self._request_running("GET", "models", timeout=2).json().get("data", [])
+            return {item["id"]: (item.get("status") or {}).get("value") for item in data if item.get("id")}
+
+        with self._lock:
+            if self._maintenance or not self.running or (not manual and not self._managed):
+                return False
+            current = states()
+            self._managed.intersection_update(k for k, v in current.items() if v != "unloaded")
+            released = False
+            for model, state in current.items():
+                if state not in {"loaded", "sleeping"} or (not manual and model not in self._managed):
+                    continue
+                loading = self._model_locks.get(model)
+                if self._active.get(model) or (loading and loading.locked()):
+                    continue
+                if enough and enough():
+                    break
+                try:
+                    self.unload_model(model)
+                    released = True
+                    logger.info("LLM Mini ComfyUI %s unload: %s", "manual" if manual else "pressure", model)
+                    deadline = time.monotonic() + 8
+                    while self.running and states().get(model) not in {None, "unloaded"}:
+                        if time.monotonic() >= deadline:
+                            logger.warning("LLM Mini timed out waiting for %s to unload", model)
+                            break
+                        time.sleep(0.05)
+                except LlamaCppError as exc:
+                    logger.warning("LLM Mini could not release %s: %s", model, exc)
+            return released
 
     def _idle_unload(self, model: str) -> None:
         with self._lock:
@@ -1063,6 +1179,9 @@ class LlamaCppRuntime:
             raise ValueError("Invalid llama.cpp unload policy.")
         settings = llama_cpp_settings()
         effective_policy = settings.default_unload_policy if unload_policy == UNLOAD_INHERIT else unload_policy
+        if effective_policy == UNLOAD_COMFY and not self.comfy_unload.ensure_pressure():
+            logger.warning("LLM Mini ComfyUI pressure hook unavailable, using after_run")
+            effective_policy = UNLOAD_AFTER_RUN
         with self._lock:
             timer = self._timers.pop(model, None)
             if timer:
@@ -1077,8 +1196,11 @@ class LlamaCppRuntime:
             raise LlamaCppError(f"The selected llama.cpp model does not advertise video input support: {model}")
         with self._lock:
             self._active[model] = self._active.get(model, 0) + 1
+            self._managed.discard(model)
+        loaded = False
         try:
             self.load_model(model, memory_policy)
+            loaded = True
             with self._lock:
                 base_url = self.base_url + "v1/"
                 token = self._token
@@ -1086,6 +1208,8 @@ class LlamaCppRuntime:
         finally:
             should_unload = False
             with self._lock:
+                if not loaded and effective_policy == UNLOAD_COMFY:
+                    effective_policy = UNLOAD_AFTER_RUN
                 self._deferred_policies.setdefault(model, set()).add(effective_policy)
                 remaining = max(0, self._active.get(model, 1) - 1)
                 if remaining:
@@ -1100,6 +1224,8 @@ class LlamaCppRuntime:
                         timer.daemon = True
                         self._timers[model] = timer
                         timer.start()
+                    elif policies == {UNLOAD_COMFY}:
+                        self._managed.add(model)
             if should_unload:
                 try:
                     self.unload_model(model, manual=False)
@@ -1138,4 +1264,5 @@ class LlamaCppRuntime:
 
 
 RUNTIME = LlamaCppRuntime()
+atexit.register(RUNTIME.comfy_unload.close)
 atexit.register(lambda: RUNTIME.stop(force=True))

@@ -46,6 +46,8 @@ const translations = {
   "model": { zh: "模型", en: "Model" },
   "response_modalities": { zh: "响应模态", en: "Response Modalities" },
   "thinking_level": { zh: "思考级别", en: "Thinking Level" },
+  "lora_model": { zh: "本地 LoRA", en: "Local LoRA" },
+  "lora_scale": { zh: "LoRA 权重", en: "LoRA Strength" },
   "files": { zh: "参考文件", en: "Reference Files" }
 };
 

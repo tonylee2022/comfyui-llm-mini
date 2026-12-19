@@ -17,7 +17,8 @@ export function setupNodeByType(node, nodeName) {
     setTimeout(() => refreshProviderWidgets(node), 50);
     setupApiChatModelTools(node);
     setupLocalUnloadPolicy(node);
-    setupChatLocalVisionBehavior(node);
+    setupThinkingOptions(node);
+    setupChatLocalModels(node);
   }
 
   if (nodeName === "LLMMiniQwenImagePERewrite") {
@@ -25,6 +26,7 @@ export function setupNodeByType(node, nodeName) {
     setTimeout(() => refreshProviderWidgets(node), 50);
     setupApiChatModelTools(node);
     setupLocalUnloadPolicy(node);
+    setupThinkingOptions(node);
     setupQwenPeProviderBehavior(node);
   }
   
@@ -171,15 +173,16 @@ function fitTranslationNodeHeight(node) {
 function setupLocalUnloadPolicy(node, afterVisibilityChange = null) {
   const policyWidget = findWidget(node, "local_unload_policy");
   if (!policyWidget) return;
-  const canonicalPolicies = ["after_run", "keep_warm", "idle"];
+  const canonicalPolicies = ["after_run", "keep_warm", "idle", "comfy"];
   const policyValues = t(
     canonicalPolicies,
-    ["执行后卸载", "保持驻留", "空闲后卸载"]
+    ["执行后卸载", "保持驻留", "空闲后卸载", "ComfyUI 统一管理"]
   );
   const canonicalize = (value) => ({
     "执行后卸载": "after_run",
     "保持驻留": "keep_warm",
     "空闲后卸载": "idle",
+    "ComfyUI 统一管理": "comfy",
     "inherit": "after_run"
   })[value] || (canonicalPolicies.includes(value) ? value : "after_run");
   const localize = (value) => policyValues[canonicalPolicies.indexOf(canonicalize(value))];
@@ -195,26 +198,11 @@ function setupLocalUnloadPolicy(node, afterVisibilityChange = null) {
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
 
-function setupQwenPeProviderBehavior(node) {
-  const seedWidget = findWidget(node, "seed");
-  const lockWidget = findWidget(node, "is_locked");
+function setupThinkingOptions(node) {
   const thinkingWidget = findWidget(node, "thinking_level");
-  const outputLanguageWidget = findWidget(node, "output_language");
-  const providerModelWidget = findWidget(node, "model_name");
-  const localModelWidgets = ["t2i_model", "edit_model", "vision_model"].map((name) => findWidget(node, name));
-  if (outputLanguageWidget) {
-    const canonicalLanguages = ["Chinese", "English"];
-    const languageValues = t(canonicalLanguages, ["中文", "英文"]);
-    const canonicalize = (value) => ({ "中文": "Chinese", "英文": "English" })[value]
-      || (canonicalLanguages.includes(value) ? value : "English");
-    const localize = (value) => languageValues[canonicalLanguages.indexOf(canonicalize(value))];
-    outputLanguageWidget.options = outputLanguageWidget.options || {};
-    outputLanguageWidget.options.values = languageValues;
-    outputLanguageWidget.value = localize(outputLanguageWidget.value);
-    outputLanguageWidget.serializeValue = () => canonicalize(outputLanguageWidget.value);
-  }
+  if (!thinkingWidget) return;
   const cloudThinking = ["auto", "disabled", "low", "medium", "high"];
-  const localThinking = ["enabled", "disabled"];
+  const localThinking = ["auto", "enabled", "disabled", "low", "medium", "high"];
   const thinkingLabels = {
     auto: t("Auto", "自动"),
     enabled: t("Enabled", "开启思考"),
@@ -241,11 +229,8 @@ function setupQwenPeProviderBehavior(node) {
   const canonicalThinking = (value) => thinkingAliases[value]
     || ([...cloudThinking, ...localThinking].includes(value) ? value : "auto");
   const updateThinkingOptions = (isLocal) => {
-    if (!thinkingWidget) return;
     let current = canonicalThinking(thinkingWidget.value);
-    if (isLocal) {
-      current = current === "disabled" ? "disabled" : "enabled";
-    } else if (current === "enabled") {
+    if (!isLocal && current === "enabled") {
       current = "auto";
     }
     const options = isLocal ? localThinking : cloudThinking;
@@ -256,9 +241,33 @@ function setupQwenPeProviderBehavior(node) {
   };
   const previousProviderChanged = node.__llmMiniProviderChanged;
   node.__llmMiniProviderChanged = (provider) => {
+    previousProviderChanged?.(provider);
+    updateThinkingOptions(provider === "llama_cpp");
+  };
+  node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
+}
+
+function setupQwenPeProviderBehavior(node) {
+  const seedWidget = findWidget(node, "seed");
+  const lockWidget = findWidget(node, "is_locked");
+  const outputLanguageWidget = findWidget(node, "output_language");
+  const providerModelWidget = findWidget(node, "model_name");
+  const localModelWidgets = ["t2i_model", "edit_model", "vision_model"].map((name) => findWidget(node, name));
+  if (outputLanguageWidget) {
+    const canonicalLanguages = ["Chinese", "English"];
+    const languageValues = t(canonicalLanguages, ["中文", "英文"]);
+    const canonicalize = (value) => ({ "中文": "Chinese", "英文": "English" })[value]
+      || (canonicalLanguages.includes(value) ? value : "English");
+    const localize = (value) => languageValues[canonicalLanguages.indexOf(canonicalize(value))];
+    outputLanguageWidget.options = outputLanguageWidget.options || {};
+    outputLanguageWidget.options.values = languageValues;
+    outputLanguageWidget.value = localize(outputLanguageWidget.value);
+    outputLanguageWidget.serializeValue = () => canonicalize(outputLanguageWidget.value);
+  }
+  const previousProviderChanged = node.__llmMiniProviderChanged;
+  node.__llmMiniProviderChanged = (provider) => {
     if (previousProviderChanged) previousProviderChanged(provider);
     const isLocal = provider === "llama_cpp";
-    updateThinkingOptions(isLocal);
     setSeedControlsVisible(node, seedWidget, isLocal);
     setWidgetVisible(node, lockWidget, !isLocal);
     setWidgetVisible(node, providerModelWidget, !isLocal);
@@ -268,14 +277,53 @@ function setupQwenPeProviderBehavior(node) {
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
 
-function setupChatLocalVisionBehavior(node) {
-  const visionWidget = findWidget(node, "vision_model");
-  if (!visionWidget) return;
+function setupChatLocalModels(node) {
+  const vision = findWidget(node, "vision_model");
+  const model = findWidget(node, "model_name");
+  const lora = findWidget(node, "lora_model");
+  const scale = findWidget(node, "lora_scale");
+  let previousSingleVision;
+  function refreshLocalModels() {
+    if (currentChatProvider(node) !== "llama_cpp") return;
+    const info = findWidget(node, "provider")?.__llmMiniProviders?.find((p) => p.id === "llama_cpp");
+    if (!info) return;
+    const folder = info.model_folders?.[model?.value];
+    if (vision) {
+      const matches = typeof folder === "string" ? info.vision_by_folder?.[folder] : null;
+      const choices = Array.isArray(matches) ? matches : [];
+      const single = choices.length === 1 ? choices[0] : null;
+      // Preserve an explicit None on refresh when the same single projector is still available.
+      if (single && single !== previousSingleVision && vision.value !== single) {
+        vision.value = single;
+        vision.callback?.(single);
+      }
+      previousSingleVision = single;
+      updateCombo(node, "vision_model", ["None", ...choices]);
+    }
+    if (!lora || !Array.isArray(info.lora_models)) return;
+    const sameFolder = (path) => path.substring(0, path.lastIndexOf("/")) === folder;
+    const files = [...info.lora_models].sort((a, b) => Number(sameFolder(b)) - Number(sameFolder(a)));
+    // Keep missing selections visible so execution reports the missing file.
+    if (lora.value && lora.value !== "None" && !files.includes(lora.value)) files.push(lora.value);
+    updateCombo(node, "lora_model", ["None", ...files]);
+  }
+  if (model && (vision || lora)) {
+    const previous = model.callback;
+    model.callback = function (...args) {
+      previous?.apply(this, args);
+      refreshLocalModels();
+    };
+  }
   const previousProviderChanged = node.__llmMiniProviderChanged;
   node.__llmMiniProviderChanged = (provider) => {
     if (previousProviderChanged) previousProviderChanged(provider);
-    setWidgetVisible(node, visionWidget, provider === "llama_cpp");
+    // Older workflows can have model-tool button labels in the two new slots.
+    if (lora && !/\.gguf$/i.test(lora.value)) lora.value = "None";
+    if (scale && !Number.isFinite(scale.value)) scale.value = 1.0;
+    for (const widget of [vision, lora, scale]) setWidgetVisible(node, widget, provider === "llama_cpp");
+    refreshLocalModels();
   };
+  node.__llmMiniRefreshLocalModels = refreshLocalModels;
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
 
@@ -330,6 +378,20 @@ function setupApiChatModelTools(node) {
       if (!models.length) throw new Error(t("No models returned.", "没有返回可用模型。"));
 
       const providers = await fetchProviderInfo();
+      if (provider === "llama_cpp") {
+        const local = providers.find((entry) => entry.id === "llama_cpp");
+        for (const item of node.graph?._nodes || [node]) {
+          if (!item.__llmMiniRefreshLocalModels) continue;
+          const widget = findWidget(item, "provider");
+          const cached = widget?.__llmMiniProviders?.find((entry) => entry.id === "llama_cpp");
+          if (cached && local) {
+            cached.lora_models = local.lora_models;
+            cached.model_folders = local.model_folders;
+            cached.vision_by_folder = local.vision_by_folder;
+          }
+          item.__llmMiniRefreshLocalModels();
+        }
+      }
       const existingModels = configuredModelsFromProviders(providers, provider);
 
       showModelSelectionModal(

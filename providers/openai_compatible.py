@@ -28,21 +28,33 @@ def normalize_chat_kwargs(kwargs: dict) -> dict:
 def apply_llama_cpp_thinking_level(kwargs: dict, thinking_level: str) -> dict:
     """将节点的思考开关转换为 llama-server 官方请求参数。"""
     result = dict(kwargs)
-    if thinking_level not in {"enabled", "disabled"}:
-        return result
-    if thinking_level == "disabled":
-        result["reasoning_effort"] = "none"
     extra_body = dict(result.get("extra_body") or {})
-    chat_template_kwargs = dict(extra_body.get("chat_template_kwargs") or {})
-    chat_template_kwargs["enable_thinking"] = thinking_level == "enabled"
-    extra_body["chat_template_kwargs"] = chat_template_kwargs
+    if thinking_level in {"disabled", "enabled", "low", "medium", "high"}:
+        template = dict(extra_body.get("chat_template_kwargs") or {})
+        template["enable_thinking"] = thinking_level != "disabled"
+        extra_body["chat_template_kwargs"] = template
+        if thinking_level == "disabled":
+            result["reasoning_effort"] = "none"
+    # Local templates accept different effort names. Scale the common token
+    # budget instead, always leaving room for the final answer.
+    limit = int(result.get("max_tokens") or 0)
+    if limit > 0 and thinking_level != "disabled" and "thinking_budget_tokens" not in extra_body:
+        quarters = {"low": 1, "high": 3}.get(thinking_level, 2)
+        extra_body.setdefault("reasoning_budget_tokens", limit * quarters // 4)
+    if not extra_body:
+        return result
     result["extra_body"] = extra_body
     return result
 
 
-def validate_llama_cpp_final_text(response_text: str, reasoning: str) -> None:
+def validate_llama_cpp_final_text(response_text: str, reasoning: str, metadata: dict | None = None, max_tokens: int = 0) -> None:
     if response_text.strip():
         return
+    if (metadata or {}).get("finish_reason") == "length":
+        raise RuntimeError(
+            f"llama.cpp reached the generation or context limit before the final answer (max_tokens={max_tokens}). "
+            "Increase Max Tokens or the model context size, or shorten the input."
+        )
     if reasoning.strip():
         raise RuntimeError(
             "llama.cpp returned reasoning but no final response. Set Thinking Level to Disabled or increase Max Tokens."
@@ -288,13 +300,16 @@ class ApiChatClient:
                 response_text = response_text.replace(match.group(0), "").strip()
         return reasoning, response_text
 
-    def send(self, user_prompt: str, system_prompt: str, temperature: float, max_tokens: int, history_json: str = "", image=None, image_url: str = "", stream: bool = False, extra_parameters: dict | None = None, thinking_level: str = "auto", retain_images_in_history: bool = False, local_unload_policy: str = "inherit", video=None, return_metadata: bool = False, local_vision_model: str = ""):
-        extra_parameters = self._prepare_extra_parameters(extra_parameters, thinking_level)
+    def send(self, user_prompt: str, system_prompt: str, temperature: float, max_tokens: int, history_json: str = "", image=None, image_url: str = "", stream: bool = False, extra_parameters: dict | None = None, thinking_level: str = "auto", retain_images_in_history: bool = False, local_unload_policy: str = "inherit", video=None, return_metadata: bool = False, local_vision_model: str = "", local_lora: str = "", lora_scale: float = 1.0):
         api_key, base_url, oauth_provider, backend = self._resolve_credentials()
+        if backend == "llama_cpp":
+            extra_parameters = apply_llama_cpp_thinking_level(
+                {"max_tokens": max_tokens, **(extra_parameters or {})}, thinking_level
+            )
+        else:
+            extra_parameters = self._prepare_extra_parameters(extra_parameters, thinking_level)
         if backend == "gemini" and thinking_level:
             extra_parameters["thinking_level"] = thinking_level
-        elif backend == "llama_cpp":
-            extra_parameters = apply_llama_cpp_thinking_level(extra_parameters, thinking_level)
         
         if video is not None and backend != "llama_cpp":
             raise RuntimeError("Video input is currently supported only by the llama_cpp provider.")
@@ -322,11 +337,22 @@ class ApiChatClient:
                 selected_vision = ""
             if (has_images or has_video) and not selected_vision:
                 raise RuntimeError(
-                    "Select a local llama.cpp vision model (mmproj) when Chat contains images or video."
+                    "Select a vision model (mmproj) from the main model's folder for images or video."
                 )
+            selected_lora = str(local_lora or "").strip()
+            if selected_lora.lower() in {"none", "(none)"}:
+                selected_lora = ""
+            if selected_lora:
+                scale = float(lora_scale)
+                if not -10.0 <= scale <= 10.0:
+                    raise ValueError("LoRA scale must be between -10 and 10.")
+                if scale == 0:
+                    selected_lora = ""
+                else:
+                    extra_parameters.setdefault("extra_body", {})["lora"] = [{"id": 0, "scale": scale}]
             runtime_model = RUNTIME.ensure_model_profile(
-                self.model_name,
-                selected_vision if (has_images or has_video) else "",
+                self.model_name, selected_vision if (has_images or has_video) else "", selected_lora,
+                require_same_vision_folder=True,
             )
             with RUNTIME.model_session(runtime_model, local_unload_policy, has_images=has_images, has_video=has_video) as (local_base_url, local_api_key):
                 client = OpenAI(api_key=local_api_key, base_url=local_base_url)
@@ -339,6 +365,8 @@ class ApiChatClient:
                     for chunk in response:
                         check_interrupted()
                         if chunk.choices:
+                            if getattr(chunk.choices[0], "finish_reason", None):
+                                response_metadata = _completion_metadata(chunk)
                             delta = chunk.choices[0].delta
                             content_chunks.append(delta.content or "")
                             r_content = getattr(delta, "reasoning_content", None)
@@ -384,7 +412,7 @@ class ApiChatClient:
         
         reasoning, response_text = self._extract_reasoning(response_text, api_reasoning)
         if backend == "llama_cpp":
-            validate_llama_cpp_final_text(response_text, reasoning)
+            validate_llama_cpp_final_text(response_text, reasoning, response_metadata, max_tokens)
         messages.append({"role": "assistant", "content": response_text})
         output_messages = _history_without_base64_images(messages, strip_images=not retain_images_in_history)
         result = (response_text, json.dumps(output_messages, ensure_ascii=False, indent=2), reasoning)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -12,48 +13,19 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
-try:
-    from .core.llama_cpp import PRIVATE_RUNTIME_CONFIG, PRIVATE_RUNTIME_ROOT, environment_check, install_help
-except ImportError:
-    from core.llama_cpp import PRIVATE_RUNTIME_CONFIG, PRIVATE_RUNTIME_ROOT, environment_check, install_help
+if __package__:
+    from .core.llama_cpp import PRIVATE_RUNTIME_CONFIG, PRIVATE_RUNTIME_ROOT, ROUTER_FLAGS, environment_check, install_help
+    from .core.llama_cpp_release import Asset, latest_release, select_assets
+else:
+    # Windows Portable isolates sys.path even when executing this script directly.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from core.llama_cpp import PRIVATE_RUNTIME_CONFIG, PRIVATE_RUNTIME_ROOT, ROUTER_FLAGS, environment_check, install_help
+    from core.llama_cpp_release import Asset, latest_release, select_assets
 
-
-LLAMA_CPP_TAG = "b10753"
-LLAMA_CPP_COMMIT = "69320fef12d3385dcf9ca45db4dcf7eec21d5f71"
-RELEASE_BASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}"
-
-
-@dataclass(frozen=True)
-class Asset:
-    filename: str
-    sha256: str
-
-    @property
-    def url(self) -> str:
-        return f"{RELEASE_BASE_URL}/{self.filename}"
-
-
-ASSETS = {
-    "windows-cuda12": (
-        Asset("llama-b10753-bin-win-cuda-12.4-x64.zip", "949c44f94ea47e02e7490df026f0b7ff53dbb64e3849ba79125227ff93160680"),
-        Asset("cudart-llama-bin-win-cuda-12.4-x64.zip", "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"),
-    ),
-    "windows-cuda13": (
-        Asset("llama-b10753-bin-win-cuda-13.3-x64.zip", "e35fb52fbf5096614fdb597d2f8bff8ae3c73387aac9bece0e61b79e39fd71b9"),
-        Asset("cudart-llama-bin-win-cuda-13.3-x64.zip", "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e"),
-    ),
-    "windows-cpu": (Asset("llama-b10753-bin-win-cpu-x64.zip", "34d3ca2371c2ce20abb9eabebe2ad5666285da1c11554ba288ca9488efe2ff11"),),
-    "linux-vulkan-x86_64": (Asset("llama-b10753-bin-ubuntu-vulkan-x64.tar.gz", "30362addb83f0d1275a608c2cc9521d2b2d9a3596704aacebaf1294f94aa91e3"),),
-    "linux-cpu-x86_64": (Asset("llama-b10753-bin-ubuntu-x64.tar.gz", "a25f023c1c68bafb315ada095fa7780e286d5867783e5eebd7dfc1e36eb1a856"),),
-    "linux-vulkan-aarch64": (Asset("llama-b10753-bin-ubuntu-vulkan-arm64.tar.gz", "cba2f4a533c77a0bc5e0bcc13d4ac1129f941ba784be915196acbb403c1b2ffa"),),
-    "linux-cpu-aarch64": (Asset("llama-b10753-bin-ubuntu-arm64.tar.gz", "4224302b9bdb52b3fdfbf2439c320d6f51e3a3afc48500d4c1a5f9a76623d2ae"),),
-    "darwin-metal-arm64": (Asset("llama-b10753-bin-macos-arm64.tar.gz", "1cd94ddf3b392c22be4664a94c60d81eac820b102750e8816761c8eda1f0af57"),),
-    "darwin-cpu-x86_64": (Asset("llama-b10753-bin-macos-x64.tar.gz", "63467769fc5b911eba76dfbc4913a69f14e68ce3a998795a8954505cfbc6f9b8"),),
-}
 
 ProgressCallback = Callable[[str, str], None]
 
@@ -72,34 +44,19 @@ def _architecture() -> str:
     return value
 
 
-def _sha256(path: Path) -> str:
+def _download(asset: Asset, target: Path) -> None:
+    """Stream into this installation's temporary directory, verifying before extraction."""
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+    size = 0
+    with urllib.request.urlopen(asset.url, timeout=60) as response, target.open("xb") as output:
+        for chunk in iter(lambda: response.read(1024 * 1024), b""):
+            size += len(chunk)
+            if size > asset.size:
+                raise RuntimeError(f"下载文件超过官方大小: {asset.filename}")
             digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _download(asset: Asset, offline: bool) -> Path:
-    cache = PRIVATE_RUNTIME_ROOT / ".downloads" / LLAMA_CPP_TAG
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / asset.filename
-    if target.is_file() and _sha256(target) == asset.sha256:
-        return target
-    if offline:
-        raise RuntimeError(f"离线缓存缺失或校验失败: {target}")
-    partial = target.with_suffix(target.suffix + ".part")
-    try:
-        with urllib.request.urlopen(asset.url, timeout=60) as response, partial.open("wb") as output:
-            shutil.copyfileobj(response, output)
-            output.flush()
-            os.fsync(output.fileno())
-        if _sha256(partial) != asset.sha256:
-            raise RuntimeError(f"下载文件 SHA256 校验失败: {asset.filename}")
-        os.replace(partial, target)
-    finally:
-        partial.unlink(missing_ok=True)
-    return target
+            output.write(chunk)
+    if size != asset.size or digest.hexdigest() != asset.sha256:
+        raise RuntimeError(f"下载文件大小或 SHA256 校验失败: {asset.filename}")
 
 
 def _safe_destination(root: Path, name: str) -> Path:
@@ -164,58 +121,138 @@ def _runtime_env(library_dirs: list[Path]) -> dict[str, str]:
     return env
 
 
-def _validate_runtime(server: Path, backend: str, library_dirs: list[Path]) -> None:
+def _validate_runtime(server: Path, backend: str, library_dirs: list[Path], commit: str) -> None:
     env = _runtime_env(library_dirs)
     outputs: dict[str, str] = {}
     for flag, timeout in (("--version", 15), ("--list-devices", 30), ("--help", 15)):
-        result = subprocess.run([str(server), flag], capture_output=True, text=True, timeout=timeout, check=False, env=env, cwd=server.parent)
+        result = subprocess.run([str(server), flag], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env, cwd=server.parent)
         outputs[flag] = (result.stdout or "") + (result.stderr or "")
         if result.returncode != 0:
             raise RuntimeError(f"llama-server {flag} 验证失败: {outputs[flag][-500:]}")
-    if "--models-dir" not in outputs["--help"] or "--models-max" not in outputs["--help"]:
+    hashes = re.findall(r"\b[0-9a-f]{7,40}\b", outputs["--version"].lower())
+    if not any(commit.startswith(value) for value in hashes):
+        raise RuntimeError("llama-server 报告的提交与发布信息不一致")
+    if any(flag not in outputs["--help"] for flag in ROUTER_FLAGS):
         raise RuntimeError("该 llama-server 不支持所需的多模型 router API")
     devices = outputs["--list-devices"].lower()
-    if backend == "cuda" and "cuda" not in devices:
+    if backend == "cuda" and not re.search(r"\bcuda\d+:", devices):
         raise RuntimeError("CUDA 运行时未检测到 CUDA 设备")
-    if backend == "vulkan" and "vulkan" not in devices:
+    if backend == "vulkan" and not re.search(r"\bvulkan\d+:", devices):
         raise RuntimeError("Vulkan 运行时未检测到 Vulkan 设备")
 
 
-def _activate(payload: Path, server: Path, library_dirs: list[Path], backend: str, source: str, force: bool) -> dict[str, str]:
-    installed = PRIVATE_RUNTIME_ROOT / "installed"
-    if installed.exists() and not force:
-        raise RuntimeError(f"私有运行时已存在: {installed}；如需替换请加 --force")
-    server_relative = server.relative_to(payload)
-    library_relatives = [path.relative_to(payload) for path in library_dirs]
-    backup = PRIVATE_RUNTIME_ROOT / ".installed.backup"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if installed.exists():
-        os.replace(installed, backup)
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
+    temporary = Path(handle.name)
     try:
-        os.replace(payload, installed)
-        config = {
-            "schema_version": 1,
-            "tag": LLAMA_CPP_TAG,
-            "commit": LLAMA_CPP_COMMIT,
-            "backend": backend,
-            "source": source,
-            "executable": str(Path("installed") / server_relative),
-            "library_dirs": [str(Path("installed") / path) for path in library_relatives],
-        }
-        PRIVATE_RUNTIME_ROOT.mkdir(parents=True, exist_ok=True)
-        temporary = PRIVATE_RUNTIME_CONFIG.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, PRIVATE_RUNTIME_CONFIG)
-        if backup.exists():
-            shutil.rmtree(backup)
+        with handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def runtime_metadata() -> dict:
+    root = PRIVATE_RUNTIME_ROOT
+    try:
+        config = json.loads((root / "runtime_config.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or config.get("schema_version") != 1:
+            return {}
+        server = (root / config["executable"]).resolve()
+        server.relative_to((root / "installed").resolve())
+        if server.name not in ("llama-server", "llama-server.exe") or not server.is_file():
+            return {}
+        if not config.get("tag") or not config.get("backend") or not re.fullmatch("[0-9a-f]{40}", config["commit"]):
+            return {}
+        return config
+    except (KeyError, OSError, ValueError, TypeError):
+        return {}
+
+
+def _cleanup_legacy_files(root: Path) -> None:
+    """Remove only installer-owned artifacts after a successful switch."""
+    downloads = root / ".downloads"
+    if downloads.is_dir() and downloads.resolve() == root.resolve() / ".downloads":
+        for folder in downloads.iterdir():
+            if not re.fullmatch(r"b\d+|v\d+\.\d+\.\d+", folder.name):
+                continue
+            if not folder.is_dir() or folder.resolve() != downloads.resolve() / folder.name:
+                continue
+            for item in folder.iterdir():
+                if item.is_file() and re.fullmatch(
+                    r"(?:llama-[\w.-]+-bin-|cudart-llama-bin-)[\w.-]+\.(?:zip|tar\.gz)(?:\.part)?", item.name
+                ):
+                    item.unlink()
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        (downloads / "stable.json").unlink(missing_ok=True)
+        if not any(downloads.iterdir()):
+            downloads.rmdir()
+
+    previous = root / "previous"
+    if not previous.is_dir() or previous.resolve() != root.resolve() / "previous":
+        return
+    config = previous / "runtime_config.json"
+    backup = previous / "installed"
+    if not config.is_file() or not backup.is_dir() or backup.resolve() != previous.resolve() / "installed":
+        return
+    info = json.loads(config.read_text(encoding="utf-8"))
+    if not isinstance(info, dict) or info.get("schema_version") != 1:
+        return
+    server = (previous / str(info.get("executable", ""))).resolve()
+    if server.is_relative_to(backup.resolve()) and server.name in {"llama-server.exe", "llama-server"} and server.is_file():
+        shutil.rmtree(backup)
+        config.unlink()
+        if not any(previous.iterdir()):
+            previous.rmdir()
+
+
+def _activate(payload: Path, config: dict, force: bool) -> dict:
+    root = PRIVATE_RUNTIME_ROOT
+    installed = root / "installed"
+    if installed.exists() and not force:
+        raise RuntimeError("私有运行时已存在，如需替换请加 --force")
+    # Keep the old runtime outside the download workspace until metadata commits.
+    # If restoration itself fails, its only copy must survive workspace cleanup.
+    staging = Path(tempfile.mkdtemp(prefix=".switch-", dir=root))
+    saved = staging / "installed"
+    try:
+        with ExitStack() as undo:
+            if installed.exists():
+                os.replace(installed, saved)
+                undo.callback(os.replace, saved, installed)
+            os.replace(payload, installed)
+            undo.callback(os.replace, installed, payload)
+            _write_json(PRIVATE_RUNTIME_CONFIG, config)
+            undo.pop_all()
     except Exception:
-        if installed.exists():
-            shutil.rmtree(installed)
-        if backup.exists():
-            os.replace(backup, installed)
+        if not saved.exists():
+            staging.rmdir()
         raise
-    return {"backend": backend, "source": source, "executable": str(installed / server_relative)}
+
+    result = {**config, "executable": str(root / config["executable"])}
+    try:
+        shutil.rmtree(staging)
+        _cleanup_legacy_files(root)
+    except (OSError, ValueError) as exc:
+        result["cleanup_warning"] = f"新版本已安装，但旧文件清理未完成: {exc}"
+    return result
+
+
+def _finish_install(payload: Path, plan: dict, force: bool, progress: ProgressCallback | None) -> dict:
+    _progress(progress, "validating", "正在验证版本、Router 参数和计算设备。")
+    server = _find_server(payload)
+    libraries = _library_dirs(payload)
+    _validate_runtime(server, plan["backend"], libraries, plan["commit"])
+    config = {
+        **{name: plan[name] for name in ("tag", "build_tag", "commit", "backend", "source")},
+        "schema_version": 1,
+        "executable": str(Path("installed") / server.relative_to(payload)),
+        "library_dirs": [str(Path("installed") / path.relative_to(payload)) for path in libraries],
+    }
+    _progress(progress, "activating", "正在切换私有运行时并清理安装文件。")
+    return _activate(payload, config, force)
 
 
 def _asset_key(backend: str) -> str:
@@ -259,38 +296,23 @@ def _select_backend(requested: str) -> str:
     return "metal" if system == "darwin" and _architecture() == "aarch64" else "cpu"
 
 
-def _install_prebuilt(
-    backend: str,
-    offline: bool,
-    force: bool,
-    progress: ProgressCallback | None = None,
-) -> dict[str, str]:
-    key = _asset_key(backend)
-    assets = ASSETS.get(key)
-    if not assets:
-        raise RuntimeError(f"没有适用于 {key} 的官方预编译包")
-    PRIVATE_RUNTIME_ROOT.mkdir(parents=True, exist_ok=True)
-    staging_parent = PRIVATE_RUNTIME_ROOT / ".staging"
-    staging_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="install-", dir=staging_parent) as temp:
+def _install_prebuilt(plan: dict, assets: list[Asset], force: bool, progress: ProgressCallback | None) -> dict:
+    staging = PRIVATE_RUNTIME_ROOT / ".staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="install-", dir=staging) as temp:
         payload = Path(temp) / "payload"
         payload.mkdir()
-        _progress(progress, "downloading", "正在下载并校验官方 llama.cpp 运行时。")
         for asset in assets:
-            _extract(_download(asset, offline), payload)
-        _progress(progress, "validating", "正在验证 llama-server 与 router 能力。")
-        server = _find_server(payload)
-        libraries = _library_dirs(payload)
-        _validate_runtime(server, backend, libraries)
-        detached = Path(temp).parent / f"activate-{os.getpid()}"
-        if detached.exists():
-            shutil.rmtree(detached)
-        os.replace(payload, detached)
-        _progress(progress, "activating", "正在原子替换节点私有运行时。")
-        return _activate(detached, detached / server.relative_to(payload), [detached / path.relative_to(payload) for path in libraries], backend, "official-release", force)
+            _progress(progress, "downloading", f"正在下载并校验 {asset.filename}")
+            archive = Path(temp) / asset.filename
+            _download(asset, archive)
+            _extract(archive, payload)
+            archive.unlink()
+        return _finish_install(payload, plan, force, progress)
 
 
 def _install_cuda_source(
+    plan: dict,
     force: bool,
     jobs: int,
     progress: ProgressCallback | None = None,
@@ -301,10 +323,10 @@ def _install_cuda_source(
     PRIVATE_RUNTIME_ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="source-", dir=PRIVATE_RUNTIME_ROOT) as temp:
         source = Path(temp) / "llama.cpp"
-        _progress(progress, "downloading", "正在克隆固定版本的官方 llama.cpp 源码。")
-        subprocess.run(["git", "clone", "--filter=blob:none", "--branch", LLAMA_CPP_TAG, "https://github.com/ggml-org/llama.cpp.git", str(source)], check=True)
+        _progress(progress, "downloading", "正在克隆最新正式版的官方 llama.cpp 源码。")
+        subprocess.run(["git", "clone", "--filter=blob:none", "--branch", plan["tag"], "https://github.com/ggml-org/llama.cpp.git", str(source)], check=True)
         commit = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        if commit != LLAMA_CPP_COMMIT:
+        if commit != plan["commit"]:
             raise RuntimeError(f"源码提交校验失败: {commit}")
         build = source / "build"
         _progress(progress, "building", "正在编译 CUDA llama-server。")
@@ -313,44 +335,40 @@ def _install_cuda_source(
         server = _find_server(build / "bin")
         payload = Path(temp) / "payload"
         shutil.copytree(server.parent, payload)
-        installed_server = _find_server(payload)
-        libraries = _library_dirs(payload)
-        _progress(progress, "validating", "正在验证 llama-server 与 CUDA 设备。")
-        _validate_runtime(installed_server, "cuda", libraries)
-        detached = Path(temp).parent / f"activate-{os.getpid()}"
-        if detached.exists():
-            shutil.rmtree(detached)
-        os.replace(payload, detached)
-        _progress(progress, "activating", "正在原子替换节点私有运行时。")
-        return _activate(detached, detached / installed_server.relative_to(payload), [detached / path.relative_to(payload) for path in libraries], "cuda", "pinned-source", force)
+        return _finish_install(payload, plan, force, progress)
 
 
 def install_runtime(
     backend: str,
-    offline: bool,
     force: bool,
     dry_run: bool,
     jobs: int,
     progress: ProgressCallback | None = None,
-) -> dict[str, str]:
-    _progress(progress, "detecting", "正在检测平台、GPU 和构建工具。")
+    expected: dict | None = None,
+) -> dict:
+    _progress(progress, "detecting", "正在检测平台并解析 llama.cpp 正式版。")
     selected = _select_backend(backend)
-    system = platform.system().lower()
-    if selected == "cuda" and system == "linux":
-        method = "pinned-source"
-    else:
-        method = "official-release"
-        _asset_key(selected)
-    plan = {"backend": selected, "source": method, "runtime_dir": str(PRIVATE_RUNTIME_ROOT), "tag": LLAMA_CPP_TAG}
+    source_build = selected == "cuda" and platform.system().lower() == "linux"
+    release = latest_release()
+    assets = [] if source_build else select_assets(release, _asset_key(selected))
+    plan = {
+        "backend": selected,
+        "source": "pinned-source" if source_build else "official-release",
+        "runtime_dir": str(PRIVATE_RUNTIME_ROOT),
+        "tag": release["tag"],
+        "build_tag": release["build_tag"],
+        "commit": release["commit"],
+        "checksums": {asset.filename: asset.sha256 for asset in assets},
+    }
     if dry_run:
         return plan
+    if expected and any(expected.get(k) != v for k, v in plan.items()):
+        raise RuntimeError("正式版或安装包已变动，请刷新后重新确认")
     if (PRIVATE_RUNTIME_ROOT / "installed").exists() and not force:
-        raise RuntimeError(f"私有运行时已存在: {PRIVATE_RUNTIME_ROOT / 'installed'}；如需替换请加 --force")
-    if selected == "cuda" and system == "linux":
-        if offline:
-            raise RuntimeError("Linux/WSL CUDA 使用固定源码构建，当前不支持 --offline")
-        return _install_cuda_source(force, jobs, progress)
-    return _install_prebuilt(selected, offline, force, progress)
+        raise RuntimeError("私有运行时已存在，如需替换请加 --force")
+    if source_build:
+        return _install_cuda_source(plan, force, jobs, progress)
+    return _install_prebuilt(plan, assets, force, progress)
 
 
 def main() -> int:
@@ -360,12 +378,11 @@ def main() -> int:
     install_parser = subparsers.add_parser("print-install", help="Print official llama.cpp build commands without executing them.")
     install_parser.add_argument("--backend", choices=["auto", "cuda", "cpu"], default="auto")
     install_parser.add_argument("--shell", choices=["auto", "bash", "powershell"], default="auto")
-    install_parser.add_argument("--ref", default="master", help="Git ref to check out (default: master).")
+    install_parser.add_argument("--ref", default="latest", help="Git ref to check out (default: latest stable).")
     runtime_parser = subparsers.add_parser("install-runtime", help="Explicitly install a verified private llama.cpp runtime inside this plugin.")
     runtime_parser.add_argument("--backend", choices=["auto", "cuda", "vulkan", "metal", "cpu"], default="auto")
-    runtime_parser.add_argument("--offline", action="store_true", help="Use only an already verified release archive cache.")
     runtime_parser.add_argument("--force", action="store_true", help="Atomically replace an existing private runtime.")
-    runtime_parser.add_argument("--dry-run", action="store_true", help="Print the selected backend and method without downloading or changing files.")
+    runtime_parser.add_argument("--dry-run", action="store_true", help="Resolve the stable release without downloading archives or changing files.")
     runtime_parser.add_argument("--jobs", type=int, default=max(1, min(16, os.cpu_count() or 1)))
     args = parser.parse_args()
 
@@ -374,11 +391,11 @@ def main() -> int:
         return 0
 
     if args.command == "install-runtime":
-        if args.jobs < 1 or args.jobs > 128:
+        if not 1 <= args.jobs <= 128:
             parser.error("--jobs must be between 1 and 128")
         try:
-            result = install_runtime(args.backend, args.offline, args.force, args.dry_run, args.jobs)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            result = install_runtime(args.backend, args.force, args.dry_run, args.jobs)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2))

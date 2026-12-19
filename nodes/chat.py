@@ -3,21 +3,16 @@ from __future__ import annotations
 from uuid import uuid4
 
 from comfy_api.latest import IO
+from ..core.chat_cache import CHAT_CACHE_KEYS
 from ..core.config import chat_provider_names, resolve_provider
+from ..core.llama_cpp import UNLOAD_POLICIES
 from ..core.persona import load_persona_text
 from ..providers.openai_compatible import ApiChatClient
 from ..core.status import StatusUpdater, get_unique_id
 
 
-LOCAL_UNLOAD_POLICIES = ["after_run", "keep_warm", "idle"]
+LOCAL_UNLOAD_POLICIES = list(UNLOAD_POLICIES[1:])
 NO_LOCAL_VISION_MODEL = "None"
-
-
-def _local_vision_options() -> list[str]:
-    from ..core.llama_cpp import discover_llama_cpp_model_catalog, llama_cpp_settings
-
-    catalog = discover_llama_cpp_model_catalog(llama_cpp_settings().model_root)
-    return [NO_LOCAL_VISION_MODEL, *[entry["id"] for entry in catalog["vision"]]]
 
 
 def _chat_fingerprint(is_locked=True):
@@ -79,6 +74,9 @@ def _render_translation_prompt(
 class ApiChatNode(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
+        from ..core.llama_cpp import discover_llama_cpp_model_catalog, llama_cpp_settings
+
+        catalog = discover_llama_cpp_model_catalog(llama_cpp_settings().model_root)
         providers = chat_provider_names()
         default_provider = providers[0] if providers else ""
         default_models = (resolve_provider(default_provider).get("default_models") or [""]) if default_provider else [""]
@@ -108,20 +106,23 @@ class ApiChatNode(IO.ComfyNode):
                 IO.Combo.Input("model_name", options=default_models, default=default_models[0]),
                 IO.Combo.Input(
                     "vision_model",
-                    options=_local_vision_options(),
+                    options=[NO_LOCAL_VISION_MODEL],
                     default=NO_LOCAL_VISION_MODEL,
-                    tooltip="llama.cpp only. Select an mmproj when the chat contains images or video.",
+                    tooltip="llama.cpp only. Choose an mmproj from the main model's folder for images or video. A single match is selected automatically.",
                 ),
                 IO.String.Input("system_prompt", multiline=True, default=""),
                 IO.String.Input("user_prompt", multiline=True, default=""),
                 IO.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.1),
                 IO.Int.Input("max_tokens", default=4096, min=1, max=128000, step=1),
-                IO.Boolean.Input("is_locked", default=True),
+                IO.Boolean.Input(
+                    "is_locked", default=True,
+                    tooltip="Lock to reuse the last successful response and history while inputs stay unchanged. Unlock to generate on every run.",
+                ),
                 IO.Combo.Input(
                     "local_unload_policy",
                     options=LOCAL_UNLOAD_POLICIES,
                     default="after_run",
-                    tooltip="llama.cpp only. Unload after execution, keep the model resident, or unload it after the configured idle period.",
+                    tooltip="llama.cpp only. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
                 ),
                 IO.Boolean.Input(
                     "retain_images_in_history",
@@ -129,9 +130,18 @@ class ApiChatNode(IO.ComfyNode):
                     tooltip="Keep Base64 image data in history_json. Disabled by default to avoid very large workflow data.",
                 ),
 
-                IO.Combo.Input("thinking_level", options=["auto", "disabled", "low", "medium", "high"], default="auto"),
+                IO.Combo.Input("thinking_level", options=["auto", "disabled", "low", "medium", "high", "enabled"], default="auto"),
                 IO.String.Input("image_url", optional=True),
                 IO.Boolean.Input("stream", default=False),
+                IO.Combo.Input(
+                    "lora_model", options=["None", *[entry["id"] for entry in catalog["lora"]]],
+                    default="None", optional=True,
+                    tooltip="llama.cpp only. Select a compatible GGUF LoRA adapter or None.",
+                ),
+                IO.Float.Input(
+                    "lora_scale", default=1.0, min=-10.0, max=10.0, step=0.05, optional=True,
+                    tooltip="llama.cpp only. Use 1 for full strength or 0 to disable LoRA.",
+                ),
             ],
             outputs=[
                 IO.String.Output("assistant_response"),
@@ -139,11 +149,12 @@ class ApiChatNode(IO.ComfyNode):
             ],
             hidden=[
                 IO.Hidden.unique_id,
+                IO.Hidden.prompt,
             ],
         )
 
     @classmethod
-    def validate_inputs(cls, model_name=None, **kwargs):
+    def validate_inputs(cls, model_name=None, vision_model=None, lora_model=None, **kwargs):
         return True
 
     @classmethod
@@ -151,7 +162,7 @@ class ApiChatNode(IO.ComfyNode):
         return _chat_fingerprint(is_locked)
 
     @classmethod
-    def execute(cls, system_prompt_input="", history_json="", images=None, video=None, provider=None, model_name=None, vision_model=NO_LOCAL_VISION_MODEL, system_prompt="", user_prompt="", temperature=0.7, max_tokens=4096, is_locked=True, local_unload_policy="after_run", retain_images_in_history=False, thinking_level="auto", image_url="", stream=False, unique_id=None):
+    def execute(cls, system_prompt_input="", history_json="", images=None, video=None, provider=None, model_name=None, vision_model=NO_LOCAL_VISION_MODEL, system_prompt="", user_prompt="", temperature=0.7, max_tokens=4096, is_locked=True, local_unload_policy="after_run", retain_images_in_history=False, thinking_level="auto", image_url="", stream=False, unique_id=None, lora_model="None", lora_scale=1.0):
         node_id = get_unique_id(cls, unique_id)
         try:
             with StatusUpdater(node_id, f"Chatting ({provider})"):
@@ -191,8 +202,12 @@ class ApiChatNode(IO.ComfyNode):
                     retain_images_in_history=retain_images_in_history,
                     local_unload_policy=local_unload_policy,
                     local_vision_model=vision_model,
+                    local_lora=lora_model,
+                    lora_scale=lora_scale,
                 )
-                return (res[0], res[1])
+                result = (res[0], res[1])
+                CHAT_CACHE_KEYS.completed(getattr(getattr(cls, "hidden", None), "prompt", None), node_id)
+                return result
         except Exception as exc:
             raise RuntimeError(f"LLM Mini API request failed: {exc}")
 
@@ -236,7 +251,7 @@ class TranslationNode(IO.ComfyNode):
                     "local_unload_policy",
                     options=LOCAL_UNLOAD_POLICIES,
                     default="after_run",
-                    tooltip="llama.cpp only. Inherit the provider default or override model unloading for this workflow.",
+                    tooltip="llama.cpp only. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
                 ),
             ],
             outputs=[IO.String.Output("text")],

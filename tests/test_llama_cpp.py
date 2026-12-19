@@ -3,18 +3,22 @@ from __future__ import annotations
 import base64
 import configparser
 import importlib
+import hashlib
 import io
 import json
+import struct
 import sys
 import tempfile
 import time
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from core import llama_cpp
-from core import llama_cpp_install
+from core.chat_cache import ChatCacheKeys
+from core import llama_cpp_install, llama_cpp_release
 from core import media
 from core import qwen_pe
 import install as install_hook
@@ -31,14 +35,168 @@ local_llama_cpp = importlib.import_module(f"{TEST_PACKAGE}.core.llama_cpp")
 
 
 class LlamaCppSetupTests(unittest.TestCase):
-    def test_pinned_release_assets_match_tag(self):
-        self.assertEqual(llama_cpp_setup.LLAMA_CPP_TAG, "b10753")
-        self.assertEqual(llama_cpp_setup.LLAMA_CPP_COMMIT, "69320fef12d3385dcf9ca45db4dcf7eec21d5f71")
-        for assets in llama_cpp_setup.ASSETS.values():
-            for asset in assets:
-                if asset.filename.startswith("llama-b"):
-                    self.assertIn(f"llama-{llama_cpp_setup.LLAMA_CPP_TAG}-", asset.filename)
-                self.assertRegex(asset.sha256, r"^[0-9a-f]{64}$")
+    def setUp(self):
+        self.commit = "a" * 40
+        self.pointer = b"b55555\n"
+        self.stable = {
+            "tag_name": "v5.4.3", "draft": False, "prerelease": False, "target_commitish": self.commit,
+            "assets": [self.asset("nightly-tag.txt", self.pointer)],
+        }
+        self.build = {
+            "tag_name": "b55555", "draft": False, "prerelease": True, "target_commitish": self.commit,
+            "assets": [
+                self.asset("llama-b55555-bin-win-cuda-13.7-x64.zip"),
+                self.asset("cudart-llama-bin-win-cuda-13.7-x64.zip"),
+                self.asset("llama-b55555-bin-win-cpu-x64.zip"),
+            ],
+        }
+
+    @staticmethod
+    def asset(name, data=b"package"):
+        return {"name": name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "state": "uploaded"}
+
+    def release(self):
+        with patch.object(llama_cpp_release, "_read", side_effect=[
+            json.dumps(self.stable).encode(), self.pointer, json.dumps(self.build).encode()
+        ]):
+            return llama_cpp_release.latest_release()
+
+    def test_stable_uses_only_its_own_build_and_matching_cuda_runtime(self):
+        release = self.release()
+        self.assertEqual(release["tag"], "v5.4.3")
+        assets = llama_cpp_release.select_assets(release, "windows-cuda13")
+        self.assertEqual(len(assets), 2)
+        self.assertTrue(all("/b55555/" in a.url and "13.7-x64" in a.url for a in assets))
+        release["assets"][1]["digest"] = None
+        with self.assertRaisesRegex(RuntimeError, "SHA256"):
+            llama_cpp_release.select_assets(release, "windows-cuda13")
+
+    def test_reject_unrelated_build_invalid_pointer_and_prerelease(self):
+        self.build["target_commitish"] = "b" * 40
+        with self.assertRaises(RuntimeError):
+            self.release()
+        self.pointer = b"b99999\n"
+        with self.assertRaises(RuntimeError):
+            self.release()
+        self.stable["prerelease"] = True
+        with self.assertRaises(RuntimeError):
+            self.release()
+
+    def test_direct_stable_release(self):
+        self.stable["assets"] = [self.asset("llama-v5.4.3-bin-ubuntu-x64.tar.gz")]
+        assets = llama_cpp_release.select_assets(self.release(), "linux-cpu-x86_64")
+        self.assertEqual(assets[0].tag, "v5.4.3")
+
+    def test_checksum_change_after_preview_blocks_install(self):
+        release = self.release()
+        with (
+            patch.object(llama_cpp_setup, "latest_release", return_value=release),
+            patch.object(llama_cpp_setup, "_asset_key", return_value="windows-cpu"),
+            patch.object(llama_cpp_setup, "_install_prebuilt") as install,
+        ):
+            preview = llama_cpp_setup.install_runtime("cpu", True, True, 1)
+            release["assets"][-1]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(RuntimeError, "重新确认"):
+                llama_cpp_setup.install_runtime("cpu", True, False, 1, expected=preview)
+            install.assert_not_called()
+
+    def test_invalid_archive_and_failed_download_leave_no_files(self):
+        asset = llama_cpp_release.select_assets(self.release(), "windows-cpu")[0]
+        for error in (b"invalid", b"short", b"oversized", OSError("connection interrupted")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with (
+                    patch.object(llama_cpp_setup, "PRIVATE_RUNTIME_ROOT", root),
+                    patch("urllib.request.urlopen", side_effect=[io.BytesIO(error) if isinstance(error, bytes) else error]),
+                    patch.object(llama_cpp_setup, "_extract") as extract,
+                    self.assertRaises((RuntimeError, OSError)),
+                ):
+                    llama_cpp_setup._install_prebuilt({}, [asset], True, None)
+                extract.assert_not_called()
+                self.assertFalse(any(f.is_file() for f in root.rglob("*")))
+
+    def test_install_and_repair_redownload_and_discard_archives(self):
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("llama-server", b"new")
+        data = bundle.getvalue()
+        release = self.release()
+        release["assets"] = [self.asset("llama-b55555-bin-win-cpu-x64.zip", data)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(llama_cpp_setup, "PRIVATE_RUNTIME_ROOT", root),
+                patch.object(llama_cpp_setup, "PRIVATE_RUNTIME_CONFIG", root / "runtime_config.json"),
+                patch.object(llama_cpp_setup, "_validate_runtime"),
+                patch.object(llama_cpp_setup, "latest_release", return_value=release),
+                patch.object(llama_cpp_setup, "_asset_key", return_value="windows-cpu"),
+                patch("urllib.request.urlopen", side_effect=[io.BytesIO(data), io.BytesIO(data)]) as fetch,
+            ):
+                for _ in range(2):
+                    llama_cpp_setup.install_runtime("cpu", force=True, dry_run=False, jobs=1)
+                    self.assertEqual(llama_cpp_setup.runtime_metadata()["commit"], self.commit)
+                    self.assertEqual((root / "installed/llama-server").read_bytes(), b"new")
+                    self.assertFalse(any((root / ".staging").iterdir()))
+                    self.assertFalse((root / ".downloads").exists())
+                    self.assertFalse((root / "previous").exists())
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_runtime_must_match_release_and_all_router_flags(self):
+        server = Path("llama-server")
+        for commit, flags in (("b" * 40, "--models-preset"), (self.commit, "")):
+            with (
+                patch.object(llama_cpp_setup.subprocess, "run", side_effect=[
+                    Mock(returncode=0, stdout=out, stderr="") for out in
+                    ("commit aaaaaaaaa", "CUDA0: GPU", "--models-dir --models-max --jinja --no-webui " + flags)
+                ]),
+                self.assertRaises(RuntimeError),
+            ):
+                llama_cpp_setup._validate_runtime(server, "cuda", [], commit)
+
+    def test_switch_restores_on_failure_and_only_cleans_managed_files_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(llama_cpp_setup, "PRIVATE_RUNTIME_ROOT", root),
+                patch.object(llama_cpp_setup, "PRIVATE_RUNTIME_CONFIG", root / "runtime_config.json"),
+            ):
+                def config(letter):
+                    return {"schema_version": 1, "tag": letter, "commit": letter * 40,
+                            "backend": "cpu", "executable": "installed/llama-server"}
+
+                def install(letter):
+                    payload = root / ("payload-" + letter)
+                    payload.mkdir()
+                    (payload / "llama-server").write_text(letter)
+                    llama_cpp_setup._activate(payload, config(letter), True)
+
+                install("a")
+                backup = root / "previous"
+                (backup / "installed").mkdir(parents=True)
+                (backup / "installed/llama-server").write_text("old")
+                (backup / "runtime_config.json").write_text(json.dumps(config("e")))
+                legacy = root / ".downloads/b100"
+                legacy.mkdir(parents=True)
+                archive = legacy / "llama-b100-bin-win-cpu-x64.zip"
+                archive.touch()
+                (legacy / "notes.txt").write_text("keep")
+                (root / "models-preset.ini").write_text("presets")
+                with patch.object(llama_cpp_setup, "_write_json", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        install("b")
+                self.assertEqual(llama_cpp_setup.runtime_metadata()["tag"], "a")
+                self.assertEqual((root / "installed/llama-server").read_text(), "a")
+                self.assertTrue(archive.is_file())
+                self.assertTrue(backup.is_dir())
+                install("c")
+                self.assertEqual(llama_cpp_setup.runtime_metadata()["tag"], "c")
+                self.assertEqual((root / "installed/llama-server").read_text(), "c")
+                self.assertFalse(archive.exists())
+                self.assertFalse(backup.exists())
+                self.assertFalse(list(root.glob(".switch-*")))
+                self.assertEqual((legacy / "notes.txt").read_text(), "keep")
+                self.assertEqual((root / "models-preset.ini").read_text(), "presets")
 
     def test_auto_cuda_requires_driver_and_toolkit(self):
         check = {
@@ -80,11 +238,12 @@ class LlamaCppSetupTests(unittest.TestCase):
 
     def test_private_install_dry_run_does_not_download(self):
         with (
+            patch.object(llama_cpp_setup, "latest_release", return_value=self.release()),
             patch.object(llama_cpp_setup, "_select_backend", return_value="cpu"),
             patch.object(llama_cpp_setup, "_asset_key", return_value="windows-cpu"),
             patch.object(llama_cpp_setup, "_download") as download,
         ):
-            result = llama_cpp_setup.install_runtime("auto", False, False, True, 4)
+            result = llama_cpp_setup.install_runtime("auto", False, True, 4)
         self.assertEqual(result["backend"], "cpu")
         download.assert_not_called()
 
@@ -103,10 +262,11 @@ class LlamaCppSetupTests(unittest.TestCase):
     def test_linux_auto_with_cuda_toolkit_selects_pinned_source(self):
         check = {"nvidia_driver": True, "nvcc": "/usr/local/cuda/bin/nvcc"}
         with (
+            patch.object(llama_cpp_setup, "latest_release", return_value=self.release()),
             patch.object(llama_cpp_setup.platform, "system", return_value="Linux"),
             patch.object(llama_cpp_setup, "environment_check", return_value=check),
         ):
-            result = llama_cpp_setup.install_runtime("auto", False, False, True, 4)
+            result = llama_cpp_setup.install_runtime("auto", False, True, 4)
         self.assertEqual(result["backend"], "cuda")
         self.assertEqual(result["source"], "pinned-source")
 
@@ -200,7 +360,7 @@ class LlamaCppSettingsTests(unittest.TestCase):
 
     def test_qwen_pe_models_can_use_any_main_and_mmproj_from_the_llm_tree(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            model_root = Path(temp_dir)
+            model_root = Path(temp_dir).resolve()
             text_root = model_root / "general-chat"
             edit_root = model_root / "custom-model"
             vision_root = model_root / "projectors" / "unrelated-name"
@@ -252,6 +412,39 @@ class LlamaCppSettingsTests(unittest.TestCase):
             self.assertIn(f"mmproj = {vision_model}", edit_section)
             self.assertIn("ctx-size = 49152", edit_section)
 
+    def test_chat_vision_models_are_scoped_to_the_exact_main_folder(self):
+        server = importlib.import_module(f"{TEST_PACKAGE}.server")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ["first", "second", "first/subfolder"]:
+                folder = root / name
+                folder.mkdir()
+                (folder / "mmproj.gguf").touch()
+            (root / "first" / "chat-00001-of-00002.gguf").touch()
+            (root / "first" / "chat-00002-of-00002.gguf").touch()
+            (root / "second" / "other.gguf").touch()
+            (root / "base.gguf").touch()
+            (root / "mmproj-root.gguf").touch()
+            settings = local_llama_cpp.LlamaCppSettings(models_dir=temp_dir)
+            with (
+                patch.object(local_llama_cpp, "llama_cpp_settings", return_value=settings),
+                patch.object(server, "load_providers", return_value={"llama_cpp": {"default_models": ["chat"]}}),
+                patch.object(server, "resolve_provider", return_value={}),
+                patch.object(server, "has_provider_credentials", return_value=True),
+            ):
+                local = server._provider_payload()[0]
+                self.assertEqual(local["model_folders"], {"chat": "first", "other": "second", "base": ""})
+                grouped = local["vision_by_folder"]
+                self.assertEqual(grouped[""], ["mmproj-root"])
+                self.assertEqual(len(grouped["first"]), 1)
+                runtime = local_llama_cpp.LlamaCppRuntime()
+                for folder in ["second", "first/subfolder", ""]:
+                    with self.assertRaisesRegex(ValueError, "same folder"):
+                        runtime.ensure_model_profile("chat", grouped[folder][0], require_same_vision_folder=True)
+                self.assertFalse(runtime._dynamic_profiles)
+                alias = runtime.ensure_model_profile("chat", grouped["first"][0], require_same_vision_folder=True)
+                self.assertEqual(runtime._dynamic_profiles[alias]["mmproj"], str(root.resolve() / "first" / "mmproj.gguf"))
+
     def test_general_model_uses_file_stem_id_without_automatic_mmproj_binding(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             model_root = Path(temp_dir)
@@ -295,6 +488,59 @@ class LlamaCppSettingsTests(unittest.TestCase):
                 [{"id": "public-model"}, {"id": internal_id}],
             )
             self.assertEqual(runtime._model(internal_id), {"id": internal_id})
+
+    def test_lora_catalog_separates_adapters_and_preserves_merged_models(self):
+        def gguf(key, value):
+            return (struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+                    + struct.pack("<Q", len(key)) + key
+                    + struct.pack("<IQ", 8, len(value)) + value)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            (root / "a" / "Repair-LoRA.gguf").touch()
+            (root / "b" / "Repair-LoRA.gguf").touch()
+            (root / "custom.gguf").write_bytes(gguf(b"adapter.type", b"lora"))
+            (root / "merged-LoRA.gguf").write_bytes(gguf(b"general.type", b"model"))
+            (root / "base-00001-of-00002.gguf").touch()
+            (root / "base-00002-of-00002.gguf").touch()
+            catalog = llama_cpp.discover_llama_cpp_model_catalog(root)
+            self.assertEqual([item["id"] for item in catalog["lora"]], [
+                "a/Repair-LoRA.gguf", "b/Repair-LoRA.gguf", "custom.gguf",
+            ])
+            self.assertEqual([item["id"] for item in catalog["main"]], ["base", "merged-LoRA"])
+
+    def test_lora_profiles_are_isolated_and_use_catalog_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ["base", "mmproj", "first-lora", "second-lora"]:
+                (root / f"{name}.gguf").touch()
+            settings = llama_cpp.LlamaCppSettings(models_dir=temp_dir)
+            runtime = llama_cpp.LlamaCppRuntime()
+            with (
+                patch.object(llama_cpp, "llama_cpp_settings", return_value=settings),
+                patch.object(llama_cpp, "MODEL_PRESET_PATH", root / "preset.ini"),
+                patch.object(llama_cpp, "load_llama_cpp_model_configs", return_value={"base": {"context_size": 8192}}),
+            ):
+                first = runtime.ensure_model_profile("base", "", "first-lora.gguf")
+                self.assertEqual(first, runtime.ensure_model_profile("base", "", "first-lora.gguf"))
+                second = runtime.ensure_model_profile("base", "", "second-lora.gguf")
+                vision = runtime.ensure_model_profile("base", "mmproj", "first-lora.gguf")
+                self.assertEqual(len({first, second, vision, runtime.ensure_model_profile("base")}), 4)
+                for name in ["base.gguf", "../first-lora.gguf", "missing.gguf"]:
+                    with self.assertRaisesRegex(ValueError, "LoRA was not found"):
+                        runtime.ensure_model_profile("base", "", name)
+                path = llama_cpp.write_llama_cpp_model_preset(settings, list(runtime._dynamic_profiles.values()))
+                ini = configparser.ConfigParser()
+                ini.read_string(path.read_text(encoding="utf-8").split("\n", 1)[1])
+                self.assertNotIn("lora", ini["base"])
+                self.assertNotIn("mmproj", ini[first])
+                self.assertEqual(ini[first]["lora"], str(root.resolve() / "first-lora.gguf"))
+                self.assertEqual(ini[second]["lora"], str(root.resolve() / "second-lora.gguf"))
+                self.assertEqual(ini[vision]["mmproj"], str(root.resolve() / "mmproj.gguf"))
+                self.assertEqual(ini[vision]["lora"], ini[first]["lora"])
+                self.assertEqual(ini[vision]["ctx-size"], "8192")
 
     def test_running_router_hot_reloads_new_profile_without_restart(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -372,6 +618,103 @@ class FakeRuntime(llama_cpp.LlamaCppRuntime):
 
 
 class LlamaCppLifecycleTests(unittest.TestCase):
+    def test_comfy_policy_is_opt_in_and_keep_warm_cancels_management(self):
+        runtime = FakeRuntime()
+        with patch.object(runtime.comfy_unload, "ensure_pressure", return_value=True):
+            with runtime.model_session("a", "comfy"):
+                self.assertNotIn("a", runtime._managed)
+            self.assertIn("a", runtime._managed)
+            with runtime.model_session("a", "keep_warm"):
+                with runtime.model_session("a", "comfy"):
+                    self.assertNotIn("a", runtime._managed)
+            self.assertNotIn("a", runtime._managed)
+        self.assertEqual(runtime.unloaded, [])
+
+    def test_comfy_policy_falls_back_on_incompatible_host(self):
+        runtime = FakeRuntime()
+        with patch.object(runtime.comfy_unload, "ensure_pressure", return_value=False):
+            with self.assertLogs("LLMMini", "WARNING"):
+                with runtime.model_session("a", "comfy"):
+                    pass
+        self.assertEqual(runtime.unloaded, ["a"])
+
+    def test_comfy_pressure_only_releases_managed_models_and_manual_skips_busy(self):
+        runtime = llama_cpp.LlamaCppRuntime()
+        alias = llama_cpp.RUNTIME_MODEL_ALIAS_PREFIX + "hidden"
+        states = {alias: "loaded", "warm": "sleeping", "busy": "loaded", "loading": "loading"}
+        def request(method, path, **kwargs):
+            if method == "POST":
+                self.assertEqual(path, "models/unload")
+                states[kwargs["json"]["model"]] = "unloaded"
+            return Mock(json=lambda: {"data": [
+                {"id": model, "status": {"value": status}} for model, status in states.items()
+            ]})
+        runtime._managed.update({alias, "busy"})
+        runtime._active["busy"] = 1
+        with patch.object(runtime, "_request_running", side_effect=request) as http:
+            self.assertFalse(runtime.release_idle_models(manual=True))
+            http.assert_not_called()
+            runtime._process = Mock(poll=Mock(return_value=None))
+            self.assertTrue(runtime.release_idle_models(manual=False))
+            self.assertEqual(states[alias], "unloaded")
+            self.assertEqual(states["warm"], "sleeping")
+            self.assertTrue(runtime.release_idle_models(manual=True))
+            self.assertEqual(states["warm"], "unloaded")
+            self.assertEqual(states["busy"], "loaded")
+            self.assertEqual(states["loading"], "loading")
+
+    def test_comfy_hook_forwards_arguments_ignores_internal_flush_and_restores(self):
+        runtime = llama_cpp.LlamaCppRuntime()
+        runtime._process = Mock(poll=Mock(return_value=None))
+        runtime._managed.add("chat")
+        bridge = runtime.comfy_unload
+        def original(memory_required, device, *args, **kwargs):
+            return memory_required, device, args, kwargs
+        host = types.ModuleType("comfy")
+        mm = host.model_management = types.ModuleType("comfy.model_management")
+        mm.free_memory = original
+        mm.get_free_memory = Mock(return_value=(100, 5))
+        device = Mock(type="cuda")
+        try:
+            with (
+                patch.dict(sys.modules, {"comfy": host, "comfy.model_management": mm}),
+                patch.object(runtime, "release_idle_models", return_value=False) as release,
+                patch.object(bridge, "available", return_value=80),
+            ):
+                self.assertTrue(bridge.ensure_pressure())
+                hook = mm.free_memory
+                self.assertTrue(bridge.ensure_pressure())
+                self.assertIs(mm.free_memory, hook)
+                mm.free_memory(1e30, device)
+                mm.free_memory(100, Mock(type="cpu"))
+                mm.free_memory(80, device)
+                with bridge.suspended():
+                    mm.free_memory(100, device)
+                release.assert_not_called()
+                self.assertEqual(mm.free_memory(100, device, [], for_dynamic=True),
+                                 original(100, device, [], for_dynamic=True))
+                self.assertEqual(release.call_count, 1)
+                release.side_effect = RuntimeError("unavailable")
+                with self.assertLogs("LLMMini", "ERROR"):
+                    self.assertEqual(mm.free_memory(100, device), original(100, device))
+        finally:
+            bridge.close()
+        self.assertIs(mm.free_memory, original)
+
+    def test_comfy_memory_bound_by_physical_vram_plus_reclaimable_cache(self):
+        bridge = llama_cpp.LlamaCppRuntime().comfy_unload
+        device = Mock()
+        bridge._mm = Mock()
+        bridge._mm.get_free_memory.return_value = (30095, 100)
+        bridge._nvml = Mock()
+        bridge._handles[device] = "handle"
+        info = bridge._nvml.nvmlDeviceGetMemoryInfo.return_value
+        info.free = 6819
+        self.assertEqual(bridge.available(device), 6919)
+        info.free = 31000
+        self.assertEqual(bridge.available(device), 30095)
+        bridge.close()
+
     def test_after_run_unloads_when_request_count_returns_to_zero(self):
         runtime = FakeRuntime()
         with runtime.model_session("model", "after_run") as (base_url, token):
@@ -438,16 +781,19 @@ class LlamaCppLifecycleTests(unittest.TestCase):
 
     def test_start_uses_argument_array_and_new_process_group(self):
         runtime = llama_cpp.LlamaCppRuntime()
-        settings = llama_cpp.LlamaCppSettings(models_dir="/tmp/models")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = Path(directory.name)
+        settings = llama_cpp.LlamaCppSettings(models_dir=str(tmp / "models"))
         process = Mock()
         process.pid = 123
         process.poll.return_value = None
         process.stdout = []
         with (
             patch.object(llama_cpp, "llama_cpp_settings", return_value=settings),
-            patch.object(runtime, "_validate_start", return_value=(llama_cpp.LlamaCppExecutable(Path("/tmp/llama-server"), "configured", (Path("/tmp"),)), "--models-dir --models-max --models-preset --fit")),
-            patch.object(llama_cpp, "write_llama_cpp_model_preset", return_value=Path("/tmp/models-preset.ini")),
-            patch.object(llama_cpp, "ROUTER_MODELS_ROOT", Path("/tmp/router-models")),
+            patch.object(runtime, "_validate_start", return_value=(llama_cpp.LlamaCppExecutable(tmp / "llama-server", "configured", (tmp,)), "--models-dir --models-max --models-preset --fit")),
+            patch.object(llama_cpp, "write_llama_cpp_model_preset", return_value=tmp / "models-preset.ini"),
+            patch.object(llama_cpp, "ROUTER_MODELS_ROOT", tmp / "router-models"),
             patch.object(runtime, "_free_port", return_value=43210),
             patch.object(runtime, "status", return_value={"running": True}),
             patch.object(llama_cpp, "check_interrupted"),
@@ -464,8 +810,8 @@ class LlamaCppLifecycleTests(unittest.TestCase):
         self.assertNotIn("--api-key", args[0])
         self.assertNotIn("--ctx-size", args[0])
         self.assertNotIn("--n-gpu-layers", args[0])
-        self.assertEqual(args[0][args[0].index("--models-dir") + 1], "/tmp/router-models")
-        self.assertEqual(args[0][args[0].index("--models-preset") + 1], "/tmp/models-preset.ini")
+        self.assertEqual(args[0][args[0].index("--models-dir") + 1], str(tmp / "router-models"))
+        self.assertEqual(args[0][args[0].index("--models-preset") + 1], str(tmp / "models-preset.ini"))
         self.assertTrue(kwargs["env"]["LLAMA_API_KEY"])
         self.assertNotIn("shell", kwargs)
         if llama_cpp.os.name != "nt":
@@ -486,6 +832,17 @@ class LlamaCppLifecycleTests(unittest.TestCase):
 
 
 class LlamaCppInstallManagerTests(unittest.TestCase):
+    def test_new_release_after_confirmation_does_not_stop_router(self):
+        manager = llama_cpp_install.LlamaCppInstallManager()
+        with (
+            patch.object(manager, "plan", return_value={"commit": "b" * 40}),
+            patch.object(llama_cpp_install, "RUNTIME") as runtime,
+            self.assertRaises(llama_cpp.LlamaCppConflictError),
+        ):
+            manager.start("auto", expected_commit="a" * 40)
+        runtime.begin_maintenance.assert_not_called()
+        runtime.stop.assert_not_called()
+
     class FakeRuntime:
         def __init__(self, conflict: bool = False):
             self.conflict = conflict
@@ -520,7 +877,7 @@ class LlamaCppInstallManagerTests(unittest.TestCase):
         runtime = self.FakeRuntime()
         plan = {"backend": "cpu", "source": "official-release", "runtime_dir": "/runtime", "tag": "b1"}
 
-        def install_runtime(backend, offline, force, dry_run, jobs, progress=None):
+        def install_runtime(backend, force, dry_run, jobs, progress=None, expected=None):
             progress("validating", "validating")
             return {"backend": "cpu", "executable": "/runtime/llama-server"}
 
@@ -642,6 +999,92 @@ class LlamaCppVideoInputTests(unittest.TestCase):
                     media.video_input_to_base64(descriptor)
 
 
+class ChatCacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.keys = ChatCacheKeys()
+
+    def prepare(self, locked, client="a", workflow="one", node_id="1"):
+        request = {
+            "client_id": client,
+            "extra_data": {"extra_pnginfo": {"workflow": {"id": workflow, "widgets_values": [locked]}}},
+            "prompt": {node_id: {"class_type": "LLMMiniApiChat", "inputs": {
+                "is_locked": locked, "user_prompt": "message", "history_json": ["10", 1],
+            }}},
+        }
+        self.keys.prepare(request)
+        self.assertEqual(request["extra_data"]["extra_pnginfo"]["workflow"]["widgets_values"], [locked])
+        return request["prompt"]
+
+    def test_lock_uses_last_completed_generation_and_ignores_unexecuted_requests(self):
+        first = self.prepare(False)
+        self.keys.completed(first, "1")
+        second = self.prepare(False)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.prepare(True), first)
+        self.keys.completed(second, "1")
+        self.assertEqual(self.prepare(True), second)
+        self.assertEqual(self.prepare(True)["1"]["inputs"]["history_json"], ["10", 1])
+        self.assertNotEqual(self.prepare(False), second)
+
+    def store(self, key, workflow="one", data=None):
+        self.keys.provider_enabled = True
+        prompt = self.prepare(False, workflow=workflow)
+        self.keys.completed(prompt, "1")
+        self.keys.store_outputs("1", key, data if data is not None else [[key], ["history"]])
+        return prompt
+
+    def test_one_result_per_scope_and_failed_batches_do_not_replace_it(self):
+        self.store("a")
+        self.store("independent", workflow="two")
+        latest = self.store("b")
+        self.assertIsNone(self.keys.lookup("a"))
+        self.assertEqual(self.keys.lookup("independent"), [["independent"], ["history"]])
+        self.assertEqual(self.keys.lookup("b"), [["b"], ["history"]])
+        self.keys.completed(self.prepare(False), "1")  # No store callback after a failed batch.
+        self.assertEqual(self.prepare(True), latest)
+        self.assertEqual(self.keys.lookup("b"), [["b"], ["history"]])
+
+    def test_only_keeps_string_outputs_and_does_not_share_mutable_lists(self):
+        data = [["reply", "second"], ["history", "other"]]
+        self.store("valid", data=data)
+        data[0].clear()
+        self.keys.lookup("valid")[1].clear()
+        self.assertEqual(self.keys.lookup("valid"), [["reply", "second"], ["history", "other"]])
+        self.store("tensor", data=[["reply"], [object()]])
+        self.assertIsNone(self.keys.lookup("tensor"))
+        self.assertIsNotNone(self.keys.lookup("valid"))
+
+    def test_memory_budget_and_repeated_replacement(self):
+        self.keys = ChatCacheKeys(max_bytes=1024)
+        for i in range(200):
+            self.store(str(i))
+        self.assertEqual(len(self.keys._latest), 1)
+        self.assertEqual(list(self.keys._by_key), ["199"])
+        large = self.store("large", data=[["reply"], ["x" * 1024]])
+        self.assertIsNone(self.keys.lookup("large"))
+        self.assertIsNone(self.keys.lookup("199"))
+        self.assertEqual(self.prepare(True), large)
+        self.assertFalse(self.keys._by_key)
+
+    def test_scope_isolated(self):
+        first = self.prepare(False)
+        self.keys.completed(first, "1")
+        for other in (self.prepare(True, client="b"), self.prepare(True, workflow="two"),
+                      self.prepare(True, node_id="2")):
+            self.assertNotEqual(next(iter(other.values()))["is_changed"], first["1"]["is_changed"])
+        self.keys.completed(self.prepare(False, client="b"), "1")
+        self.assertEqual(self.prepare(True), first)
+
+    def test_linked_switch_and_other_node_types_are_unchanged(self):
+        linked = self.prepare(["10", 0])
+        self.assertNotIn("is_changed", linked["1"])
+        self.assertEqual(linked["1"]["inputs"]["is_locked"], ["10", 0])
+        other = {"class_type": "LLMMiniTranslation", "inputs": {"is_locked": False}}
+        self.keys.prepare({"prompt": {"1": other}})
+        self.assertNotIn("is_changed", other)
+        self.assertFalse(other["inputs"]["is_locked"])
+
+
 class LlamaCppChatThinkingTests(unittest.TestCase):
     def test_local_chat_uses_selected_main_and_vision_models(self):
         response = Mock(
@@ -676,9 +1119,36 @@ class LlamaCppChatThinkingTests(unittest.TestCase):
             )
 
         self.assertEqual(result[0], "done")
-        runtime.ensure_model_profile.assert_called_once_with("main-model", "vision-model")
+        runtime.ensure_model_profile.assert_called_once_with(
+            "main-model", "vision-model", "", require_same_vision_folder=True,
+        )
         request = openai_client.chat.completions.create.call_args.kwargs
         self.assertEqual(request["model"], "__llm_mini_runtime__selected")
+        self.assertNotIn("lora", request["extra_body"])
+
+    def test_chat_lora_strength_is_per_request_and_preserves_thinking_options(self):
+        client = openai_compatible.ApiChatClient("llama_cpp", "main", "", "")
+        runtime = MagicMock()
+        runtime.model_session.return_value.__enter__.return_value = ("http://localhost/v1/", "test")
+        sdk = MagicMock()
+        create = sdk.OpenAI.return_value.chat.completions.create
+        create.return_value = Mock(choices=[Mock(message=Mock(content="ok", reasoning_content=""), finish_reason="stop")], usage=None)
+        with (
+            patch.object(client, "_resolve_credentials", return_value=("", "", "", "llama_cpp")),
+            patch.object(local_llama_cpp, "RUNTIME", runtime),
+            patch.dict(sys.modules, {"openai": sdk}),
+        ):
+            for scale in (1.0, -0.5, 0):
+                client.send("test", "", 0, 256, thinking_level="enabled", local_lora="repair.gguf", lora_scale=scale)
+                runtime.ensure_model_profile.assert_called_with(
+                    "main", "", "repair.gguf" if scale else "", require_same_vision_folder=True,
+                )
+                body = create.call_args.kwargs["extra_body"]
+                self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
+                self.assertEqual(body.get("lora"), [{"id": 0, "scale": scale}] if scale else None)
+            for scale in (float("nan"), float("inf"), -11):
+                with self.assertRaisesRegex(ValueError, "LoRA scale"):
+                    client.send("test", "", 0, 256, local_lora="repair.gguf", lora_scale=scale)
 
     def test_local_chat_media_requires_explicit_vision_model(self):
         client = openai_compatible.ApiChatClient("llama_cpp", "main-model", "", "")
@@ -694,6 +1164,23 @@ class LlamaCppChatThinkingTests(unittest.TestCase):
                 image_url="data:image/png;base64,abc",
                 local_vision_model="None",
             )
+
+    def test_thinking_reserves_final_answer_and_honors_explicit_budget(self):
+        apply = openai_compatible.apply_llama_cpp_thinking_level
+        for level in ("enabled", "low", "medium", "high", "auto"):
+            result = apply({"max_tokens": 128}, level)
+            self.assertEqual(result["extra_body"]["reasoning_budget_tokens"], {"low": 32, "high": 96}.get(level, 64))
+            self.assertNotIn("reasoning_effort", result)
+            if level == "auto":
+                self.assertNotIn("chat_template_kwargs", result["extra_body"])
+        custom = {"max_tokens": 128, "extra_body": {"reasoning_budget_tokens": 31}}
+        self.assertEqual(apply(custom, "enabled")["extra_body"]["reasoning_budget_tokens"], 31)
+        self.assertNotIn("reasoning_budget_tokens", apply({"max_tokens": 128}, "disabled")["extra_body"])
+
+    def test_truncated_reasoning_reports_generation_limit(self):
+        with self.assertRaisesRegex(RuntimeError, "max_tokens=64") as raised:
+            openai_compatible.validate_llama_cpp_final_text("", "secret", {"finish_reason": "length"}, 64)
+        self.assertNotIn("secret", str(raised.exception))
 
     def test_enabled_thinking_explicitly_enables_llama_chat_template(self):
         result = openai_compatible.apply_llama_cpp_thinking_level(

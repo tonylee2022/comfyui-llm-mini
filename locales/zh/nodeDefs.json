@@ -4,13 +4,15 @@
     "inputs": {
       "provider": { "name": "提供商" },
       "model_name": { "name": "模型" },
-      "vision_model": { "name": "本地视觉模型", "tooltip": "仅用于 llama.cpp；聊天包含图像或视频时，选择要与主模型配合使用的 mmproj。" },
+      "vision_model": { "name": "本地视觉模型", "tooltip": "只列出与主模型同目录的 mmproj。仅有一个时自动选中，有多个时手动选择。纯文本聊天不会加载视觉模型。" },
+      "lora_model": { "name": "本地 LoRA", "tooltip": "仅用于 llama.cpp。选择与主模型匹配的 GGUF LoRA 文件，选 None 可关闭。" },
+      "lora_scale": { "name": "LoRA 权重", "tooltip": "默认 1.0 表示原始强度，设为 0 可关闭 LoRA。" },
       "system_prompt": { "name": "系统提示词" },
       "user_prompt": { "name": "用户提示词" },
       "history_json": { "name": "历史记录 JSON" },
       "temperature": { "name": "温度" },
       "max_tokens": { "name": "最大 Token" },
-      "is_locked": { "name": "锁定缓存", "tooltip": "开启时相同输入不会重复执行；关闭时每次都会重新请求。" },
+      "is_locked": { "name": "锁定缓存", "tooltip": "开启后，输入不变时会复用最近一次成功的回复和对话历史，切换工作流再返回也可复用。关闭后每次运行都重新生成。重启后缓存清空。" },
       "retain_images_in_history": { "name": "历史保留图像", "tooltip": "默认关闭，以避免 Base64 图像使历史记录和工作流文件过大。" },
       "system_prompt_input": { "name": "加载人格面具" },
       "thinking_level": { "name": "思考级别", "tooltip": "本地模型可开启或关闭思考；非本地模型沿用 API Chat 的自动、禁用、低、中、高选项。" },
@@ -18,7 +20,7 @@
       "video": { "name": "参考视频", "tooltip": "可选视频输入，仅用于实际声明支持视频的 llama.cpp 模型。" },
       "image_url": { "name": "图像 URL" },
       "stream": { "name": "流式输出" },
-      "local_unload_policy": { "name": "本地模型卸载策略", "tooltip": "仅用于 llama.cpp：执行后卸载、保持驻留或空闲后卸载。" }
+      "local_unload_policy": { "name": "本地模型卸载策略", "tooltip": "选择 ComfyUI 统一管理后，模型保持驻留，直到 ComfyUI 需要显存或手动卸载全部模型。" }
     },
     "outputs": {
       "0": { "name": "助手回复" },
@@ -46,7 +48,7 @@
       "provider": { "name": "提供商" },
       "model_name": { "name": "模型" },
       "is_locked": { "name": "锁定缓存", "tooltip": "开启时相同输入不会重复执行；关闭时每次都会重新请求。" },
-      "local_unload_policy": { "name": "本地模型卸载策略", "tooltip": "仅用于 llama.cpp：执行后卸载、保持驻留或空闲后卸载。" }
+      "local_unload_policy": { "name": "本地模型卸载策略", "tooltip": "选择 ComfyUI 统一管理后，模型保持驻留，直到 ComfyUI 需要显存或手动卸载全部模型。" }
     },
     "outputs": {
       "0": { "name": "文本" }

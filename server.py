@@ -32,6 +32,24 @@ def _provider_payload() -> list[dict]:
                 "default_models": info.get("default_models", []),
             }
         )
+    local = next((item for item in payload if item["id"] == "llama_cpp"), None)
+    if local is not None:
+        from .core.llama_cpp import discover_llama_cpp_model_catalog, llama_cpp_settings
+
+        catalog = discover_llama_cpp_model_catalog(llama_cpp_settings().model_root)
+        local["model_folders"] = {
+            item["id"]: item["relative_path"].rpartition("/")[0] for item in catalog["main"]
+        }
+        vision_by_folder = {}
+        for item in catalog["vision"]:
+            folder = item["relative_path"].rpartition("/")[0]
+            vision_by_folder.setdefault(folder, []).append(item["id"])
+        local["vision_by_folder"] = vision_by_folder
+        local["lora_models"] = [item["id"] for item in catalog["lora"]]
+        # Older saved selections may include adapters as standalone models.
+        local["default_models"] = [
+            model for model in local["default_models"] if model in local["model_folders"]
+        ] or ["click Refresh Models"]
     return payload
 
 
@@ -67,7 +85,7 @@ def register_routes() -> None:
 
     @PromptServer.instance.routes.post("/llm-mini/providers")
     async def providers_route(request):
-        return web.json_response({"providers": _provider_payload()})
+        return web.json_response({"providers": await asyncio.to_thread(_provider_payload)})
 
     @PromptServer.instance.routes.post("/llm-mini/models")
     async def models_route(request):
@@ -267,7 +285,7 @@ def register_routes() -> None:
 
             backend = request.query.get("backend", "auto")
             shell = request.query.get("shell", "auto")
-            ref = request.query.get("ref", "master")
+            ref = request.query.get("ref", "latest")
             return web.json_response(await asyncio.to_thread(install_help, backend, shell, ref))
         except Exception as exc:
             return route_error(exc)
@@ -278,7 +296,10 @@ def register_routes() -> None:
             from .core.llama_cpp_install import INSTALLER
 
             backend = request.query.get("backend", "auto")
-            return web.json_response(await asyncio.to_thread(INSTALLER.status, backend))
+            refresh = request.query.get("refresh") == "1"
+            if request.query.get("rollback") == "1":
+                raise ValueError("已移除版本回退功能，请刷新页面")
+            return web.json_response(await asyncio.to_thread(INSTALLER.status, backend, refresh))
         except Exception as exc:
             return route_error(exc)
 
@@ -289,7 +310,9 @@ def register_routes() -> None:
 
             data = await request.json()
             backend = str(data.get("backend", "auto") or "auto").strip()
-            state = await asyncio.to_thread(INSTALLER.start, backend)
+            if data.get("rollback"):
+                raise ValueError("已移除版本回退功能，请刷新页面")
+            state = await asyncio.to_thread(INSTALLER.start, backend, str(data.get("commit", "")))
             return web.json_response(state, status=202)
         except Exception as exc:
             return route_error(exc)
@@ -441,4 +464,15 @@ def register_routes() -> None:
         except Exception as exc:
             return route_error(exc)
 
+    from .core.chat_cache import CHAT_CACHE_KEYS, register_chat_results
+    PromptServer.instance.add_on_prompt_handler(CHAT_CACHE_KEYS.prepare)
+    try:
+        register_chat_results(PromptServer.instance.app)
+    except Exception as exc:
+        logger.warning("LLM Mini cross-workflow chat cache unavailable: %s", exc)
+    try:
+        from .core.llama_cpp import RUNTIME
+        RUNTIME.comfy_unload.attach_manual(PromptServer.instance.app)
+    except Exception as exc:
+        logger.warning("LLM Mini ComfyUI manual unload unavailable: %s", exc)
     _REGISTERED = True

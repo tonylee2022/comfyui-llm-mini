@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
-import llama_cpp_setup
-from core.llama_cpp import PRIVATE_RUNTIME_ROOT
+if __package__:
+    from . import llama_cpp_setup
+    from .core.llama_cpp import PRIVATE_RUNTIME_ROOT
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import llama_cpp_setup
+    from core.llama_cpp import PRIVATE_RUNTIME_ROOT
 
 
 def main() -> int:
@@ -24,7 +30,6 @@ def main() -> int:
     try:
         result = llama_cpp_setup.install_runtime(
             "auto",
-            offline=False,
             force=False,
             dry_run=False,
             jobs=max(1, min(16, os.cpu_count() or 1)),

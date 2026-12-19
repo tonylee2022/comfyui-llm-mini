@@ -28,12 +28,13 @@ async function refreshAllApiChatNodes() {
 }
 
 export async function setupProviderManager(node) {
-  const canonicalUnloadPolicies = ["after_run", "keep_warm", "idle"];
-  const localizedUnloadPolicies = t(canonicalUnloadPolicies, ["执行后卸载", "保持驻留", "空闲后卸载"]);
+  const canonicalUnloadPolicies = ["after_run", "keep_warm", "idle", "comfy"];
+  const localizedUnloadPolicies = t(canonicalUnloadPolicies, ["执行后卸载", "保持驻留", "空闲后卸载", "ComfyUI 统一管理"]);
   const unloadPolicyValue = (value) => ({
     "执行后卸载": "after_run",
     "保持驻留": "keep_warm",
-    "空闲后卸载": "idle"
+    "空闲后卸载": "idle",
+    "ComfyUI 统一管理": "comfy"
   })[value] || (canonicalUnloadPolicies.includes(value) ? value : "after_run");
   const unloadPolicyLabel = (value) => localizedUnloadPolicies[canonicalUnloadPolicies.indexOf(unloadPolicyValue(value))];
   let currentProvidersData = [];
@@ -123,6 +124,7 @@ export async function setupProviderManager(node) {
     statusWidget.value = [
       status.running ? t(`✅ llama.cpp router running (PID ${status.pid || "?"})`, `✅ llama.cpp router 正在运行（PID ${status.pid || "?"}）`) : t("⏹️ llama.cpp router stopped", "⏹️ llama.cpp router 未启动"),
       env.executable ? t(`Executable (${env.executable_source || "unknown"}): ${env.executable}`, `可执行文件（${env.executable_source || "未知来源"}）：${env.executable}`) : t("Executable: not found", "可执行文件：未找到"),
+      env.version || "",
       t(`Private runtime: ${env.private_runtime_installed ? "installed" : "not installed"}`, `节点私有运行时：${env.private_runtime_installed ? "已安装" : "未安装"}`),
       t(`GGUF: ${env.gguf_count || 0}, mmproj: ${env.mmproj_count || 0}, loaded: ${loaded}`, `GGUF：${env.gguf_count || 0}，mmproj：${env.mmproj_count || 0}，已加载：${loaded}`),
       env.router_capable === false && env.executable ? t("⚠️ Router API flags were not detected.", "⚠️ 未检测到 Router API 参数。") : "",
@@ -664,14 +666,17 @@ export async function setupProviderManager(node) {
     }
   });
 
-  const llamaInstallLabel = t("Install / Upgrade llama.cpp", "安装 / 升级 llama.cpp");
-  node.addWidget("button", llamaInstallLabel, llamaInstallLabel, async () => {
+  const changeLlamaRuntime = async () => {
+    if (llamaInstallPolling) return;
     if (providerWidget.value !== "llama_cpp") {
       alert(t("Select the llama_cpp provider first.", "请先选择 llama_cpp 提供商。"));
       return;
     }
     try {
-      const statusResponse = await api.fetchApi("/llm-mini/llama/runtime/install-status?backend=auto");
+      llamaInstallPolling = true;
+      statusWidget.value = t("Checking latest stable release...", "正在查询最新正式版…");
+      node.setDirtyCanvas(true, true);
+      const statusResponse = await api.fetchApi("/llm-mini/llama/runtime/install-status?backend=auto&refresh=1");
       const installStatus = await statusResponse.json();
       if (!statusResponse.ok) throw new Error(installStatus.error || `HTTP ${statusResponse.status}`);
       if (installStatus.state === "running") {
@@ -681,23 +686,25 @@ export async function setupProviderManager(node) {
       const plan = installStatus.plan || {};
       if (plan.error) throw new Error(plan.error);
       const currentTag = plan.current?.tag || t("not installed", "未安装");
+      const target = [plan.tag, plan.build_tag].filter(Boolean).join(" / ");
       const action = !plan.installed
         ? t("install", "安装")
         : (plan.current?.tag === plan.tag ? t("repair", "修复") : t("upgrade", "升级"));
       const promptText = t(
-        `Confirm llama.cpp ${action}?\nCurrent: ${currentTag}\nTarget: ${plan.tag}\nBackend: ${plan.backend}\nMethod: ${plan.source}\nDirectory: ${plan.runtime_dir}\n\nThe managed router will stop. Models are not downloaded.`,
-        `确认${action} llama.cpp？\n当前版本：${currentTag}\n目标版本：${plan.tag}\n后端：${plan.backend}\n方式：${plan.source}\n目录：${plan.runtime_dir}\n\n本插件管理的 router 将停止；不会下载模型。`
+        `Confirm llama.cpp ${action}?\nCurrent: ${currentTag}\nTarget: ${target}\nBackend: ${plan.backend}\nMethod: ${plan.source}\nDirectory: ${plan.runtime_dir}\n\nThe managed router will stop. After success, the old runtime and installer archives will be removed. GGUF files are unaffected.`,
+        `确认${action} llama.cpp？\n当前版本：${currentTag}\n目标版本：${target}\n后端：${plan.backend}\n方式：${plan.source}\n目录：${plan.runtime_dir}\n\n插件将停止 Router。安装成功后清理旧版运行时和安装包，不影响 GGUF 模型。`
       );
+      statusWidget.value = t(`Current: ${currentTag} → ${target}`, `当前版本 ${currentTag} → ${target}`);
+      node.setDirtyCanvas(true, true);
       if (!confirm(promptText)) return;
 
       const response = await api.fetchApi("/llm-mini/llama/runtime/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backend: "auto" })
+        body: JSON.stringify({ backend: "auto", commit: plan.commit })
       });
       let state = await response.json();
       if (!response.ok) throw new Error(state.error || `HTTP ${response.status}`);
-      llamaInstallPolling = true;
       while (llamaInstallPolling && state.state === "running") {
         statusWidget.value = t(
           `llama.cpp installation: ${state.phase || "running"}\n${state.message || ""}`,
@@ -711,7 +718,8 @@ export async function setupProviderManager(node) {
       }
       if (!llamaInstallPolling) return;
       if (state.state === "failed") throw new Error(state.error || state.message || t("Installation failed.", "安装失败。"));
-      alert(t("llama.cpp runtime installed successfully. Start it when needed.", "llama.cpp 运行时安装完成，可按需启动。"));
+      alert(t(`Private runtime switched to ${target}. Start it when needed.`, `私有运行时已切换到 ${target}，可按需启动。`));
+      if (state.result?.cleanup_warning) alert(state.result.cleanup_warning);
       await loadSelectedProviderConfig();
     } catch (error) {
       alert(t(`Install failed: ${error.message}`, `安装失败：${error.message}`));
@@ -720,7 +728,9 @@ export async function setupProviderManager(node) {
     } finally {
       llamaInstallPolling = false;
     }
-  });
+  };
+  const installLabel = t("Install / Upgrade llama.cpp (stable)", "安装 / 升级 llama.cpp 正式版");
+  node.addWidget("button", installLabel, installLabel, changeLlamaRuntime);
 
   const llamaStartLabel = t("Start llama.cpp", "启动 llama.cpp");
   node.addWidget("button", llamaStartLabel, llamaStartLabel, async () => {
