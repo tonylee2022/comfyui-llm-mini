@@ -99,6 +99,27 @@ ComfyUI 的“卸载全部模型”会同步释放本插件管理的所有空闲
 
 Provider Manager 中的“ComfyUI 显存策略”控制相反方向的操作。默认 `auto` 在加载 LLM 前预计显存不足时尝试释放 ComfyUI 模型，`keep` 可禁止主动释放。
 
+### 本机 Strata-T8 管理
+
+在本机配置 `strata_t8` 提供商，地址为 `http://127.0.0.1:<port>/v1`。Windows 整合包默认使用推理端口 8080 和管理端口 17880。自定义管理端口可参考 [config.example.ini](config.example.ini)。
+
+在“管理 Strata-T8”中，两个目录都支持直接粘贴绝对路径或点击“浏览”。
+
+1. **安装目录**选择包含 `portable.py` 和 `runtime` 的可信整合包根目录，例如 `D:\Strata-T8`。点击“保存安装目录”后会校验文件结构及协议版本。更换整合包时，需要先关闭旧启动器再启动新的实例。
+2. **模型根目录**选择模型所在文件夹或其上一级目录，例如 `D:\Strata-data`。点击“预览模型”检查列表，点击“保存模型目录”后立即同步节点下拉列表。预览和保存目录不会切换正在运行的模型。目录不存在或未识别到完整模型时，原设置保持不变。
+
+在 API Chat 或 Provider Manager 中选择 `strata_t8`，点击“管理 Strata-T8”。打开面板会在需要时启动后台管理服务，扫描模型根目录及其直接子目录。模型 ID 来自启动器的目录检查结果。面板可查看可用显存、启动或停止推理服务、卸载当前模型，也可为目标模型设置上下文和视觉模式。DeepSeek 的推理速度与 Chat 的思考级别分别设置。点击“应用并切换模型”会将参数保存到 Strata 并重启共用的推理服务，其他客户端也会受影响。
+
+节点运行时会按模型 ID 自动启动或切换，等待服务就绪，再发送请求。模型权重由第一次推理按需加载。多节点可各自选择模型，建议连续使用同一个模型以减少切换。遇到其他任务正在推理、身份或端口不匹配时，请检查启动器状态。测试新选择前先关闭缓存锁定。思考级别“自动”沿用模型默认值，“关闭”发送 `none`，其余级别为 `low`、`medium`、`high` 和 `max`。
+
+#### 仅管理显存
+
+未启用启动器管理时，先手动启动 Strata-T8，然后在 Provider Manager 配置 OpenAI 兼容提供商 `strata_t8`（也识别 `strata` 和 `strata-t8`）。填写服务实际使用的本机地址，例如 `http://127.0.0.1:8080/v1`，刷新模型列表并选择当前模型。API Chat、翻译和 Qwen Image 2.1 PE Rewrite 都可选择上述四种卸载策略。连续调用时，建议各节点都选“ComfyUI 统一管理”。工作流里单独的 Strata Control 卸载节点仍会按自己的配置执行。
+
+插件通过同一地址的 `/v1/status` 和 `/v1/unload` 管理支持自动加载的 Strata 协议 1 服务，卸载后保留 HTTP 服务。只管理本插件实际调用过的本机模型。切换服务实例、模型或有其他客户端接手后，旧请求的卸载操作会跳过。命中 Chat 缓存不会发起请求或接管模型。
+
+空闲秒数和 ComfyUI 显存策略沿用 Provider Manager 的 llama.cpp 设置。Strata 选择“ComfyUI 统一管理”且显存策略为 `auto` 时，冷启动前会先释放 ComfyUI 在当前 CUDA 设备上可卸载的模型和空闲缓存。选择 `keep` 可关闭这一步。
+
 ### Qwen Image 2.1 PE 提示词改写
 
 `Qwen Image 2.1 PE Rewrite` 沿用 API Chat 中已配置的提供商与固定模型列表，也支持本项目管理的 llama.cpp router 和本地 GGUF。任务需要明确选择：`t2i` 只接受文字，`edit` 接收图片和编辑要求，`reverse_t2i` 使用 T2I 主模型与视觉模型在一次推理中直接从图片生成可用于文生图的提示词。本地模式分别配置 `t2i_model`、`edit_model` 和 `vision_model`（mmproj）；Edit 模型仅用于 `edit`，不参与 `reverse_t2i`。三个列表扫描整个 LLM 目录及其子目录，不要求文件位于 Qwen PE 专用目录，也不根据 T2I、Edit 或视觉模型的名称自动配对；主模型列表排除 mmproj 和 LoRA 适配器，视觉模型列表包含全部 mmproj GGUF，由用户自行选择。每个文件以实际文件名去掉 `.gguf` 后作为选择 ID，重名时附加稳定后缀；目录只用于组织文件。`t2i` 以纯文本方式加载所选主模型；`edit` 与 `reverse_t2i` 首次实际使用相应主模型与 mmproj 时才向 router 注册内部配置，不预生成全部组合，也不重启 router。不兼容组合会由 llama.cpp 在加载阶段报错。非本地模式继续使用 `provider + model_name`，执行 `edit` 或 `reverse_t2i` 时提供商必须在 Provider Manager 中声明支持图像输入。节点最多接收 10 张参考图，图像沿用 API Chat 的现有规则：超过约 4MP 时等比例缩放后再发送，不改变原始 ComfyUI `IMAGE`。

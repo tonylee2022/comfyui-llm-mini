@@ -136,7 +136,7 @@ class QwenImagePERewriteNode(IO.ComfyNode):
                 IO.Int.Input("seed", default=42, min=0, max=2147483647, step=1, control_after_generate=True),
                 IO.Combo.Input(
                     "thinking_level",
-                    options=["auto", "disabled", "low", "medium", "high", "enabled"],
+                    options=["auto", "disabled", "low", "medium", "high", "enabled", "max"],
                     default="auto",
                 ),
                 IO.Combo.Input(
@@ -302,6 +302,7 @@ class QwenImagePERewriteNode(IO.ComfyNode):
                         image=image_tensors,
                         stream=False,
                         thinking_level=thinking_level,
+                        local_unload_policy=local_unload_policy,
                         return_metadata=True,
                     )
                     output_task = "t2i"
@@ -321,6 +322,7 @@ class QwenImagePERewriteNode(IO.ComfyNode):
                         image=image_tensors or None,
                         stream=False,
                         thinking_level=thinking_level,
+                        local_unload_policy=local_unload_policy,
                         return_metadata=True,
                     )
                     output_task = task

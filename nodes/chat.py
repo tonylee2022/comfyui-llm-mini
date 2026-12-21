@@ -122,7 +122,7 @@ class ApiChatNode(IO.ComfyNode):
                     "local_unload_policy",
                     options=LOCAL_UNLOAD_POLICIES,
                     default="after_run",
-                    tooltip="llama.cpp only. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
+                    tooltip="Local llama.cpp or Strata-T8. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
                 ),
                 IO.Boolean.Input(
                     "retain_images_in_history",
@@ -130,7 +130,7 @@ class ApiChatNode(IO.ComfyNode):
                     tooltip="Keep Base64 image data in history_json. Disabled by default to avoid very large workflow data.",
                 ),
 
-                IO.Combo.Input("thinking_level", options=["auto", "disabled", "low", "medium", "high", "enabled"], default="auto"),
+                IO.Combo.Input("thinking_level", options=["auto", "disabled", "low", "medium", "high", "enabled", "max"], default="auto"),
                 IO.String.Input("image_url", optional=True),
                 IO.Boolean.Input("stream", default=False),
                 IO.Combo.Input(
@@ -251,7 +251,7 @@ class TranslationNode(IO.ComfyNode):
                     "local_unload_policy",
                     options=LOCAL_UNLOAD_POLICIES,
                     default="after_run",
-                    tooltip="llama.cpp only. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
+                    tooltip="Local llama.cpp or Strata-T8. ComfyUI managed mode keeps the model until ComfyUI needs VRAM or you unload all models.",
                 ),
             ],
             outputs=[IO.String.Output("text")],

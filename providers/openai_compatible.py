@@ -14,6 +14,8 @@ from ..core.http_logging import log_http_response
 from ..core.interrupt import check_interrupted
 from ..core.media import tensor_to_data_uri, video_input_to_base64
 from ..core.oauth import resolve_oauth_marker
+from ..core.strata import STRATA, is_local_strata
+from ..core.strata_launcher import managed_launcher
 from .native import list_anthropic_models, list_gemini_models, send_anthropic_chat, send_gemini_sdk_chat
 
 
@@ -170,6 +172,9 @@ def call_codex_responses(api_key: str, model: str, messages: list[dict]) -> str:
 
 def list_models(provider: str, api_key: str = "", base_url: str = "") -> list[str]:
     info = resolve_provider(provider, api_key, base_url)
+    if managed_launcher(provider, info.get("base_url", "")):
+        result = STRATA.control(provider, info["base_url"], info.get("api_key", ""), "scan")
+        return [item["id"] for item in result["models"]]
     backend = info.get("backend", "openai_compatible")
     if backend == "llama_cpp":
         from ..core.llama_cpp import RUNTIME
@@ -306,6 +311,12 @@ class ApiChatClient:
             extra_parameters = apply_llama_cpp_thinking_level(
                 {"max_tokens": max_tokens, **(extra_parameters or {})}, thinking_level
             )
+        elif is_local_strata(self.provider, base_url):
+            extra_parameters = dict(extra_parameters or {})
+            effort = {"disabled": "none", "low": "low", "medium": "medium",
+                      "high": "high", "max": "max", "enabled": "high"}.get(thinking_level)
+            if effort:
+                extra_parameters["reasoning_effort"] = effort
         else:
             extra_parameters = self._prepare_extra_parameters(extra_parameters, thinking_level)
         if backend == "gemini" and thinking_level:
@@ -388,27 +399,35 @@ class ApiChatClient:
         else:
             from openai import OpenAI
 
-            client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
-            response = client.chat.completions.create(
-                **normalize_chat_kwargs({"model": self.model_name, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": stream, **extra_parameters})
-            )
-            if stream:
-                content_chunks = []
-                reasoning_chunks = []
-                for chunk in response:
-                    if chunk.choices:
-                        delta = chunk.choices[0].delta
-                        content_chunks.append(delta.content or "")
-                        r_content = getattr(delta, "reasoning_content", None)
-                        if r_content:
-                            reasoning_chunks.append(r_content)
-                response_text = "".join(content_chunks)
-                api_reasoning = "".join(reasoning_chunks)
-            else:
-                response_metadata = _completion_metadata(response)
-                message = response.choices[0].message
-                response_text = message.content or ""
-                api_reasoning = getattr(message, "reasoning_content", None) or ""
+            with STRATA.model_session(self.provider, base_url, api_key, self.model_name, local_unload_policy):
+                client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
+                def verify_model(item):
+                    actual = getattr(item, "model", None)
+                    if is_local_strata(self.provider, base_url) and actual and actual != self.model_name:
+                        raise RuntimeError(f"Strata 返回的模型为 {actual}，与请求的 {self.model_name} 不符。")
+
+                response = client.chat.completions.create(
+                    **normalize_chat_kwargs({"model": self.model_name, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": stream, **extra_parameters})
+                )
+                if stream:
+                    content_chunks = []
+                    reasoning_chunks = []
+                    for chunk in response:
+                        verify_model(chunk)
+                        if chunk.choices:
+                            delta = chunk.choices[0].delta
+                            content_chunks.append(delta.content or "")
+                            r_content = getattr(delta, "reasoning_content", None)
+                            if r_content:
+                                reasoning_chunks.append(r_content)
+                    response_text = "".join(content_chunks)
+                    api_reasoning = "".join(reasoning_chunks)
+                else:
+                    verify_model(response)
+                    response_metadata = _completion_metadata(response)
+                    message = response.choices[0].message
+                    response_text = message.content or ""
+                    api_reasoning = getattr(message, "reasoning_content", None) or ""
         
         reasoning, response_text = self._extract_reasoning(response_text, api_reasoning)
         if backend == "llama_cpp":

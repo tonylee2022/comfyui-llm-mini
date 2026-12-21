@@ -1,4 +1,4 @@
-"""ComfyUI unload integration for this plugin's local llama.cpp router."""
+"""Shared ComfyUI unload integration for local model runtimes."""
 from __future__ import annotations
 
 import asyncio
@@ -14,13 +14,29 @@ logger = logging.getLogger("LLMMini")
 
 class ComfyUnload:
     def __init__(self, runtime):
-        self.runtime = runtime
+        self._runtimes = [runtime]
         self._local = threading.local()
         self._lock = threading.RLock()
         self._mm = self._original = self._wrapper = None
         self._nvml = None
         self._handles = {}
         self._manual = False
+
+    def add_runtime(self, runtime):
+        self._runtimes.append(runtime)
+
+    def _release(self, *, manual, enough=None):
+        released = False
+        for runtime in self._runtimes:
+            try:
+                if not (runtime.running if manual else runtime.has_managed_models):
+                    continue
+                if enough and enough():
+                    break
+                released |= runtime.release_idle_models(manual=manual, enough=enough)
+            except Exception:
+                logger.exception("LLM Mini failed to release idle %s models", type(runtime).__name__)
+        return released
 
     @contextlib.contextmanager
     def suspended(self):
@@ -41,11 +57,11 @@ class ComfyUnload:
         async def on_free(request, handler):
             response = await handler(request)
             if (request.method == "POST" and request.path in {"/free", "/api/free"}
-                    and response.status == 200 and self.runtime.running):
+                    and response.status == 200 and any(rt.running for rt in self._runtimes)):
                 try:
                     flags = await request.json()
                     if flags.get("unload_models") or flags.get("free_memory"):
-                        await asyncio.to_thread(self.runtime.release_idle_models, manual=True)
+                        await asyncio.to_thread(self._release, manual=True)
                 except Exception:
                     logger.exception("LLM Mini failed to follow ComfyUI's manual unload request")
             return response
@@ -81,15 +97,14 @@ class ComfyUnload:
                 return free
 
     def _pressure(self, required, device):
-        rt = self.runtime
-        if (not rt.has_managed_models or getattr(self._local, "busy", False)
-                or getattr(device, "type", None) != "cuda" or not 0 < required < 1e30):
+        if (getattr(self._local, "busy", False) or getattr(device, "type", None) != "cuda"
+                or not 0 < required < 1e30 or not any(rt.has_managed_models for rt in self._runtimes)):
             return
         with self.suspended():
             if self.available(device) >= required:
                 return
             start = time.monotonic()
-            if not rt.release_idle_models(manual=False, enough=lambda: self.available(device) >= required):
+            if not self._release(manual=False, enough=lambda: self.available(device) >= required):
                 return
             # Router acknowledgement may precede the driver returning the memory.
             deadline = time.monotonic() + 3

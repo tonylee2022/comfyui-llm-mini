@@ -8,6 +8,8 @@ logger = logging.getLogger("LLMMini")
 
 from .core.config import has_api_or_oauth_credentials, has_provider_credentials, load_providers, provider_credential_status, resolve_provider, validate_provider_id
 from .core.persona import builtin_persona_path, local_persona_path, resolve_persona_path
+from .core.strata import STRATA, is_local_strata
+from .core.strata_launcher import can_configure_strata, directory_settings
 from .providers.openai_compatible import list_models
 
 _REGISTERED = False
@@ -26,6 +28,8 @@ def _provider_payload() -> list[dict]:
                 "display_name": info.get("display_name", provider_id),
                 "has_credentials": has_key,
                 "chat_available": chat_available,
+                "local_strata": is_local_strata(provider_id, resolved.get("base_url", "")),
+                "managed_strata": can_configure_strata(provider_id, resolved.get("base_url", "")),
                 "supports_chat": bool(info.get("supports_chat")),
                 "supports_image": bool(info.get("supports_image")),
                 "supports_video": bool(info.get("supports_video")),
@@ -105,6 +109,26 @@ def register_routes() -> None:
         except Exception as exc:
             return route_error(exc, models=[])
 
+    @PromptServer.instance.routes.post("/llm-mini/strata")
+    async def strata_route(request):
+        # Directory changes are local control-panel operations, never workflow inputs.
+        origin = request.headers.get("Origin")
+        if (request.remote not in ("127.0.0.1", "::1") or request.content_type != "application/json"
+                or (origin and origin != f"{request.scheme}://{request.host}")):
+            return web.json_response({"error": "Strata 管理仅允许本机访问。"}, status=403)
+        try:
+            data = await request.json()
+            provider = "strata_t8"
+            resolved = resolve_provider(provider)
+            action = data.get("action", "status")
+            result = await asyncio.to_thread(
+                STRATA.control, provider, resolved.get("base_url", ""), resolved.get("api_key", ""),
+                action, data.get("model", ""), data.get("settings"), data.get("models_dir"), data.get("install_dir"),
+            )
+            return web.json_response(result)
+        except Exception as exc:
+            return route_error(exc, **directory_settings())
+
     @PromptServer.instance.routes.get("/llm-mini/config/get")
     async def get_config_route(request):
         try:
@@ -115,6 +139,7 @@ def register_routes() -> None:
             return web.json_response({
                 "provider": provider,
                 "base_url": resolved.get("base_url", ""),
+                "managed_strata": can_configure_strata(provider, resolved.get("base_url", "")),
                 "backend": resolved.get("backend", "openai_compatible"),
                 "has_key": has_key,
                 "credential_status": credential_status,

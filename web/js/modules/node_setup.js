@@ -3,6 +3,7 @@ import { refreshProviderWidgets, fetchProviderInfo, findWidget, updateCombo, t }
 import { showModelSelectionModal } from "./modal.js";
 import { setupPersonaManager } from "./persona.js";
 import { setupProviderManager } from "./provider.js";
+import { showStrataManager, strataLabel } from "./strata.js";
 import { scheduleLocalization } from "./localization.js";
 
 export function isTargetNode(nodeName) {
@@ -192,7 +193,9 @@ function setupLocalUnloadPolicy(node, afterVisibilityChange = null) {
   policyWidget.serializeValue = () => canonicalize(policyWidget.value);
   node.__llmMiniProviderChanged = (provider) => {
     policyWidget.value = localize(policyWidget.value);
-    setWidgetVisible(node, policyWidget, provider === "llama_cpp");
+    const info = providerWidgetInfo(node, provider);
+    setWidgetVisible(node, policyWidget, provider === "llama_cpp" || !!info?.local_strata);
+    node.__llmMiniStrataTools?.(!!info?.managed_strata);
     if (afterVisibilityChange) afterVisibilityChange();
   };
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
@@ -203,6 +206,7 @@ function setupThinkingOptions(node) {
   if (!thinkingWidget) return;
   const cloudThinking = ["auto", "disabled", "low", "medium", "high"];
   const localThinking = ["auto", "enabled", "disabled", "low", "medium", "high"];
+  const strataThinking = [...cloudThinking, "max"];
   const thinkingLabels = {
     auto: t("Auto", "自动"),
     enabled: t("Enabled", "开启思考"),
@@ -210,6 +214,7 @@ function setupThinkingOptions(node) {
     low: t("Low", "低"),
     medium: t("Medium", "中"),
     high: t("High", "高"),
+    max: t("Max", "极高"),
   };
   const thinkingAliases = {
     "自动": "auto",
@@ -219,6 +224,8 @@ function setupThinkingOptions(node) {
     "低": "low",
     "中": "medium",
     "高": "high",
+    "极高": "max",
+    Max: "max",
     Auto: "auto",
     Enabled: "enabled",
     Disabled: "disabled",
@@ -227,13 +234,16 @@ function setupThinkingOptions(node) {
     High: "high",
   };
   const canonicalThinking = (value) => thinkingAliases[value]
-    || ([...cloudThinking, ...localThinking].includes(value) ? value : "auto");
-  const updateThinkingOptions = (isLocal) => {
+    || ([...strataThinking, ...localThinking].includes(value) ? value : "auto");
+  const updateThinkingOptions = (provider) => {
     let current = canonicalThinking(thinkingWidget.value);
-    if (!isLocal && current === "enabled") {
+    const info = providerWidgetInfo(node, provider);
+    // Preserve a saved Max selection until the asynchronous provider list arrives.
+    const strata = info?.local_strata ?? ["strata_t8", "strata-t8", "strata"].includes(provider);
+    const options = provider === "llama_cpp" ? localThinking : strata ? strataThinking : cloudThinking;
+    if (!options.includes(current)) {
       current = "auto";
     }
-    const options = isLocal ? localThinking : cloudThinking;
     thinkingWidget.options = thinkingWidget.options || {};
     thinkingWidget.options.values = options.map((value) => thinkingLabels[value]);
     thinkingWidget.value = thinkingLabels[current];
@@ -242,7 +252,7 @@ function setupThinkingOptions(node) {
   const previousProviderChanged = node.__llmMiniProviderChanged;
   node.__llmMiniProviderChanged = (provider) => {
     previousProviderChanged?.(provider);
-    updateThinkingOptions(provider === "llama_cpp");
+    updateThinkingOptions(provider);
   };
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
@@ -272,7 +282,10 @@ function setupQwenPeProviderBehavior(node) {
     setWidgetVisible(node, lockWidget, !isLocal);
     setWidgetVisible(node, providerModelWidget, !isLocal);
     for (const widget of localModelWidgets) setWidgetVisible(node, widget, isLocal);
-    for (const widget of node.__llmMiniModelToolWidgets || []) setWidgetVisible(node, widget, !isLocal);
+    const managed = providerWidgetInfo(node, provider)?.managed_strata;
+    for (const [index, widget] of (node.__llmMiniModelToolWidgets || []).entries()) {
+      setWidgetVisible(node, widget, !isLocal && (!managed || index === 0));
+    }
   };
   node.__llmMiniProviderChanged(findWidget(node, "provider")?.value);
 }
@@ -354,6 +367,10 @@ function currentChatProvider(node) {
   return providerWidget ? String(providerWidget.value || "").trim() : "";
 }
 
+function providerWidgetInfo(node, provider) {
+  return findWidget(node, "provider")?.__llmMiniProviders?.find(item => item.id === provider);
+}
+
 function setupApiChatModelTools(node) {
   if (node.__llmMiniModelToolsReady) return;
   node.__llmMiniModelToolsReady = true;
@@ -361,6 +378,7 @@ function setupApiChatModelTools(node) {
   const label = t("Refresh & Configure Model List", "刷新并配置模型列表");
   const refreshButton = node.addWidget("button", label, label, async () => {
     const provider = currentChatProvider(node);
+    if (providerWidgetInfo(node, provider)?.managed_strata) return showStrataManager(node);
     if (!provider) {
       alert(t("Please select a provider first.", "请先选择一个提供商。"));
       return;
@@ -457,6 +475,10 @@ function setupApiChatModelTools(node) {
   });
 
   node.__llmMiniModelToolWidgets = [refreshButton, customModelInput, addModelButton];
+  node.__llmMiniStrataTools = (managed) => {
+    refreshButton.label = managed ? strataLabel() : label;
+    for (const widget of [customModelInput, addModelButton]) setWidgetVisible(node, widget, !managed);
+  };
 
   node.size = [node.comfyClass === "LLMMiniQwenImagePERewrite" ? 320 : 300, node.computeSize()[1]];
 }

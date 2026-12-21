@@ -2,6 +2,7 @@ import { api } from "../../../../scripts/api.js";
 import { app } from "../../../../scripts/app.js";
 import { t, findWidget, updateCombo, fetchProviderInfo, refreshProviderWidgets, copyToClipboard } from "./utils.js";
 import { showModelSelectionModal, showDeviceAuthModal, showLlamaCppManagerModal } from "./modal.js";
+import { showStrataManager, strataLabel } from "./strata.js";
 
 const PROVIDER_ID_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}$/u;
 const CHAT_BACKENDS = ["openai_compatible", "anthropic"];
@@ -288,6 +289,7 @@ export async function setupProviderManager(node) {
   async function loadSelectedProviderConfig() {
     stopPolling();
     const provider = providerWidget.value;
+    updateStrataTools(false);
     toggleLlamaWidgets();
     if (!provider || provider === "custom_provider") {
       baseUrlWidget.value = "";
@@ -325,6 +327,8 @@ export async function setupProviderManager(node) {
       const data = await response.json();
       
       const rawBaseUrl = data.base_url || "";
+      if (providerWidget.value !== provider) return;
+      updateStrataTools(!!data.managed_strata);
       if (provider === "google" && !rawBaseUrl) {
         baseUrlWidget.value = t("Leave blank (Google GenAI SDK)", "无需填写（Google GenAI SDK）");
       } else {
@@ -833,8 +837,9 @@ export async function setupProviderManager(node) {
   });
 
   const refreshModelsLabel = t("Refresh & Configure Model List", "刷新并配置模型列表");
-  node.addWidget("button", refreshModelsLabel, refreshModelsLabel, async () => {
+  const refreshModelsButton = node.addWidget("button", refreshModelsLabel, refreshModelsLabel, async () => {
     const provider = providerWidget.value;
+    if (provider === "strata_t8" && refreshModelsButton.strata) return showStrataManager(node);
     if (!provider || provider === "custom_provider") {
       alert(t("Please select a valid provider first.", "请先选择一个有效的提供商。"));
       return;
@@ -900,7 +905,7 @@ export async function setupProviderManager(node) {
   customModelInput.serializeValue = () => undefined;
 
   const addModelLabel = t("Add Custom Model", "添加自定义模型");
-  node.addWidget("button", addModelLabel, addModelLabel, async () => {
+  const addModelButton = node.addWidget("button", addModelLabel, addModelLabel, async () => {
     const provider = providerWidget.value;
     if (!provider || provider === "custom_provider") {
       alert(t("Please select a valid provider first.", "请先选择一个有效的提供商。"));
@@ -966,6 +971,14 @@ export async function setupProviderManager(node) {
       node.setDirtyCanvas(true, true);
     }
   });
+
+  function updateStrataTools(managed) {
+    refreshModelsButton.strata = managed;
+    refreshModelsButton.label = managed ? strataLabel() : refreshModelsLabel;
+    for (const widget of [customModelInput, addModelButton]) setWidgetVisible(widget, !managed);
+    node.size = [350, node.computeSize()[1]];
+    node.setDirtyCanvas(true, true);
+  }
 
   const originalConfigure = node.onConfigure;
   node.onConfigure = function() {

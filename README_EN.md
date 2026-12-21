@@ -99,6 +99,27 @@ ComfyUI's manual unload-all action releases all idle instances managed by this p
 
 Provider Manager's ComfyUI Memory Policy controls the reverse direction. The default `auto` tries to release ComfyUI models before loading an LLM when available VRAM appears insufficient. Select `keep` to disable that behavior.
 
+### Local Strata-T8 management
+
+Configure the local `strata_t8` provider at `http://127.0.0.1:<port>/v1`. The Windows portable package defaults to inference port 8080 and launcher port 17880. See [config.example.ini](config.example.ini) for custom launcher ports.
+
+In **Manage Strata-T8**, paste absolute paths or use **Browse** for each folder.
+
+1. **Install folder** selects the trusted package root containing `portable.py` and `runtime`. **Save install path** checks the files and protocol version. Close the previous launcher before starting a different installation.
+2. **Model folder** accepts a single model folder or its parent. **Preview models** shows the detected IDs. **Save model path** updates node dropdowns immediately. Neither action switches the running model. Missing folders and folders without complete models leave the saved settings intact.
+
+Choose `strata_t8` in API Chat or Provider Manager and select **Manage Strata-T8**. The panel starts the background launcher if needed and scans the model root and its immediate subdirectories. You can check VRAM, start or stop the inference service, unload the model, and configure context and vision per model. DeepSeek speed and chat reasoning effort are independent. **Apply and switch** saves the settings in Strata and restarts the shared backend, affecting other clients.
+
+Each node requests its own model. The plugin starts or switches the backend, checks its identity and waits for readiness before sending the request. The first request loads weights. Group consecutive calls by model to avoid repeated restarts. Unlock the Chat cache when testing. Auto leaves reasoning effort to the model, Disabled sends `none`, and the other levels send `low`, `medium`, `high` or `max`.
+
+#### Memory management without launcher control
+
+Start Strata-T8 and configure an OpenAI-compatible provider named `strata_t8` in Provider Manager. The aliases `strata` and `strata-t8` also work. Enter the actual loopback URL, for example `http://127.0.0.1:8080/v1`, refresh models and select the active model. API Chat, Translation and Qwen Image 2.1 PE Rewrite support the four policies above. For consecutive calls, select `comfy` on each node. A separate Strata Control unload node still executes independently.
+
+The plugin uses the same server's `/v1/status` and `/v1/unload` endpoints. It requires protocol 1 with automatic loading and leaves the HTTP service running. It tracks only local models used by the plugin and skips stale unloads after a server or model change or another client's request. Chat cache hits do not take control of a model.
+
+Idle seconds and ComfyUI Memory Policy use the llama.cpp settings in Provider Manager. With `comfy` and `auto`, a cold Strata start first releases eligible ComfyUI models and unused cache on the current CUDA device. Select `keep` to disable this step.
+
 ### Qwen Image 2.1 PE Prompt Rewrite
 
 `Qwen Image 2.1 PE Rewrite` reuses API Chat's configured providers and fixed model lists, while also supporting the project-managed llama.cpp router and local GGUFs. The task is explicit: `t2i` accepts text only, `edit` accepts images plus an editing instruction, and `reverse_t2i` uses the selected T2I main model plus vision model to generate the final reusable text-to-image prompt in one inference. Local mode configures `t2i_model`, `edit_model`, and `vision_model` (mmproj) separately; the Edit model is used only by `edit` and does not participate in `reverse_t2i`. All three lists scan the complete LLM directory tree: files do not need to be stored in a Qwen PE directory, and T2I, Edit, and vision files are not paired by filename. Both main-model lists exclude projectors and LoRA adapters. Select a projector independently from the vision list. Files use their actual filename without `.gguf` as the selection ID, with a stable suffix when names collide; directories only organize files. `t2i` loads the selected main model without a projector. For `edit` and `reverse_t2i`, the runtime registers the corresponding internal main-model-plus-mmproj profile only when it is first used; it neither pre-generates every combination nor restarts the router. Incompatible combinations fail during llama.cpp loading. Non-local mode continues to use `provider + model_name`; Edit and reverse-T2I require the provider to declare image-input support in Provider Manager. The node accepts up to 10 reference images and uses API Chat's existing image rule: inputs above roughly 4MP are proportionally downscaled before upload without changing the original ComfyUI `IMAGE`.
